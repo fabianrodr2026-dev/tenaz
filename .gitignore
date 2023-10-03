@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.next/
+coverage/
+.env
+.env.*
+!.env.example
+*.log
+__pycache__/
+.venv/
+.pytest_cache/
+.DS_Store
+
+# No documentation in this repository; it lives in ../docs/
+*.md
+docs/
+features.json
