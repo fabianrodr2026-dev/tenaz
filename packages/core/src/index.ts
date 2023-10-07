@@ -1,2 +1,13 @@
 export { decode, encode, encodeText, type Json } from "./codec.ts";
+export { isUuid, type Queryable } from "./db.ts";
 export { SerializationError, serializeError, TenazError, type SerializedError } from "./errors.ts";
+export {
+  ensureTenant,
+  FINAL_STATUSES,
+  getRun,
+  startRun,
+  type RunRecord,
+  type RunStatus,
+  type StartRunParams,
+  type StartRunResult,
+} from "./runs.ts";
