@@ -1,0 +1,75 @@
+import { TenazError, type SerializedError, type StepKind } from "@tenaz/core";
+
+export { SerializationError, TenazError, type SerializedError } from "@tenaz/core";
+
+/** This worker no longer holds the run's lease. It must stop and write nothing more for the run. */
+export class LeaseLostError extends TenazError {
+  override name = "LeaseLostError";
+  readonly runId: string;
+
+  constructor(runId: string, how: string) {
+    super(`Run ${runId} is no longer leased to this worker (${how})`);
+    this.runId = runId;
+  }
+}
+
+/** The worker is shutting down. Runs it was executing are given back for another worker. */
+export class WorkerStoppingError extends TenazError {
+  override name = "WorkerStoppingError";
+
+  constructor() {
+    super("The worker is shutting down");
+  }
+}
+
+/** Replay reached a different step than the one saved at that position. The run fails and is not retried. */
+export class NonDeterminismError extends TenazError {
+  override name = "NonDeterminismError";
+  readonly code = "non_determinism";
+  readonly seq: number;
+  readonly expected: { readonly name: string; readonly kind: StepKind };
+  readonly actual: { readonly name: string; readonly kind: StepKind | "end" };
+
+  constructor(
+    runId: string,
+    seq: number,
+    expected: { name: string; kind: StepKind },
+    actual: { name: string; kind: StepKind | "end" },
+  ) {
+    const called = actual.kind === "end" ? "the workflow returned" : `the code called "${actual.name}" (${actual.kind})`;
+    super(`Run ${runId} replayed differently at step ${seq}: expected step "${expected.name}" (${expected.kind}), ${called}`);
+    this.seq = seq;
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+/**
+ * A step threw. The workflow can catch this and carry on. On replay the same StepError is thrown again
+ * from the saved failure, so code that catches it takes the same path every time.
+ */
+export class StepError extends TenazError {
+  override name = "StepError";
+  readonly stepName: string;
+  readonly seq: number;
+  /** The original error as stored: name, message, code and stack. */
+  readonly failure: SerializedError;
+  readonly code: string | undefined;
+
+  constructor(stepName: string, seq: number, failure: SerializedError) {
+    super(`Step "${stepName}" failed: ${failure.message}`);
+    this.stepName = stepName;
+    this.seq = seq;
+    this.failure = failure;
+    this.code = failure.code;
+  }
+}
+
+/** Tenaz's own database calls failed. The run is left for the reaper to recover; it is not failed. */
+export class EngineUnavailableError extends TenazError {
+  override name = "EngineUnavailableError";
+
+  constructor(cause: unknown) {
+    super(`The Tenaz database could not be reached: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
+}
