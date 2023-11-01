@@ -1,0 +1,176 @@
+import { ensureTenant, getRun, startRun, type RunRecord } from "@tenaz/core";
+import pg from "pg";
+import { RunFailedError, RunNotFoundError, TenazError, WaitTimeoutError } from "./errors.ts";
+import { silentLogger, type Logger } from "./logger.ts";
+import { Worker, type WorkerOptions } from "./worker.ts";
+import type { Workflow } from "./workflow.ts";
+
+export interface TenazOptions {
+  /** Tenaz creates and owns a pool for this database. */
+  readonly connectionString?: string;
+  /** Or use the application's pool. Tenaz leaves it open on close(). */
+  readonly pool?: pg.Pool;
+  /** Size of the pool Tenaz creates. Defaults to 20. */
+  readonly poolSize?: number;
+  /** Runs are recorded under this tenant. Defaults to "default". */
+  readonly tenant?: string;
+  /** Idempotency keys are unique per namespace. Defaults to "default". */
+  readonly namespace?: string;
+  readonly logger?: Logger;
+}
+
+export interface StartOptions {
+  /** Starting again with the same key returns the first run instead of a new one. */
+  readonly idempotencyKey?: string;
+  /** Defaults to "default". */
+  readonly queue?: string;
+  /** Higher runs are claimed first. Defaults to 0. */
+  readonly priority?: number;
+}
+
+export interface WaitOptions {
+  /** Defaults to waiting for ever. */
+  readonly timeoutMs?: number;
+  /** Defaults to 250 ms. */
+  readonly pollMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface RunHandle<O> {
+  readonly id: string;
+  /** False when the idempotency key already belonged to a run. */
+  readonly created: boolean;
+  /** Waits for the run to finish. Throws RunFailedError if it failed or was cancelled. */
+  result(options?: WaitOptions): Promise<O>;
+}
+
+export type ClientWorkerOptions = Omit<WorkerOptions, "db" | "createListenClient" | "logger"> & {
+  readonly logger?: Logger;
+  /** Set to false to poll without a LISTEN connection. */
+  readonly listen?: boolean;
+};
+
+/** The entry point for an application: start runs, read them, wait for results, and run workers. */
+export class Tenaz {
+  readonly pool: pg.Pool;
+  readonly tenant: string;
+  readonly namespace: string;
+
+  readonly #ownsPool: boolean;
+  readonly #listenConfig: pg.ClientConfig;
+  readonly #logger: Logger;
+  readonly #workers = new Set<Worker>();
+  #tenantId: Promise<string> | undefined;
+  #closed = false;
+
+  constructor(options: TenazOptions) {
+    if (options.pool) {
+      this.pool = options.pool;
+      this.#ownsPool = false;
+      this.#listenConfig = options.pool.options;
+    } else if (options.connectionString) {
+      this.pool = new pg.Pool({ connectionString: options.connectionString, max: options.poolSize ?? 20 });
+      this.#ownsPool = true;
+      this.#listenConfig = { connectionString: options.connectionString };
+    } else {
+      throw new TypeError("Tenaz needs a connectionString or pool");
+    }
+    this.tenant = options.tenant ?? "default";
+    this.namespace = options.namespace ?? "default";
+    this.#logger = options.logger ?? silentLogger;
+    if (this.#ownsPool) {
+      // An idle client that errors (e.g. the server restarts) must not crash the process.
+      this.pool.on("error", (error) => this.#logger.warn("idle database connection failed", { error }));
+    }
+  }
+
+  async start<I, O>(workflow: Workflow<I, O>, input: I, options: StartOptions = {}): Promise<RunHandle<O>> {
+    this.#assertOpen();
+    const { id, created } = await startRun(this.pool, {
+      tenantId: await this.#tenant(),
+      namespace: this.namespace,
+      queue: options.queue ?? "default",
+      workflowName: workflow.name,
+      workflowVersion: workflow.version,
+      input,
+      idempotencyKey: options.idempotencyKey ?? null,
+      priority: options.priority ?? 0,
+    });
+    return { id, created, result: (wait) => this.result<O>(id, wait) };
+  }
+
+  getRun(runId: string): Promise<RunRecord | null> {
+    return getRun(this.pool, runId);
+  }
+
+  /** Waits for a run to finish and returns its output. */
+  async result<O = unknown>(runId: string, options: WaitOptions = {}): Promise<O> {
+    const timeoutMs = options.timeoutMs ?? Number.POSITIVE_INFINITY;
+    const pollMs = options.pollMs ?? 250;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      options.signal?.throwIfAborted();
+      const run = await getRun(this.pool, runId);
+      if (!run) throw new RunNotFoundError(runId);
+      if (run.status === "succeeded") return run.output as O;
+      if (run.status === "failed" || run.status === "cancelled") {
+        throw new RunFailedError(runId, run.status, run.error ?? { name: "Error", message: "The run ended without an error" });
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new WaitTimeoutError(runId, timeoutMs);
+      await delay(Math.min(pollMs, remaining), options.signal);
+    }
+  }
+
+  /** Creates a worker on this client's database. Call run() on it; close() stops it. */
+  worker(options: ClientWorkerOptions): Worker {
+    this.#assertOpen();
+    const { listen = true, logger, ...rest } = options;
+    const worker = new Worker({
+      ...rest,
+      db: this.pool,
+      logger: logger ?? this.#logger,
+      createListenClient: listen ? () => new pg.Client(this.#listenConfig) : undefined,
+    });
+    this.#workers.add(worker);
+    return worker;
+  }
+
+  /** Stops the workers this client created and closes the pool if Tenaz created it. */
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await Promise.all([...this.#workers].map((worker) => worker.stop()));
+    if (this.#ownsPool) await this.pool.end();
+  }
+
+  #tenant(): Promise<string> {
+    this.#tenantId ??= ensureTenant(this.pool, this.tenant).catch((error: unknown) => {
+      this.#tenantId = undefined;
+      throw error;
+    });
+    return this.#tenantId;
+  }
+
+  #assertOpen(): void {
+    if (this.#closed) throw new TenazError("This Tenaz client is closed");
+  }
+}
+
+function delay(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason as Error);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason as Error);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
