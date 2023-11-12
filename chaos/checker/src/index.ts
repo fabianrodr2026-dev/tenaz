@@ -1,0 +1,185 @@
+import { expectedOutput, type Delivery } from "@tenaz/chaos-workloads";
+import { decode, type Queryable } from "@tenaz/core";
+import { inspect, isDeepStrictEqual } from "node:util";
+
+/** The invariants from design section 4.1 that apply to the workloads checked so far. */
+export type Invariant = "I1" | "I2" | "I3" | "I4" | "I6";
+
+export interface Violation {
+  readonly invariant: Invariant;
+  readonly runId?: string;
+  readonly detail: string;
+}
+
+export interface CheckStats {
+  readonly runs: number;
+  readonly byStatus: Record<string, number>;
+  readonly checkpoints: number;
+  readonly claims: number;
+  readonly recoveries: number;
+  readonly leaseLost: number;
+  readonly deliveries: number;
+  readonly duplicateDeliveries: number;
+}
+
+export interface CheckReport {
+  readonly ok: boolean;
+  readonly violations: Violation[];
+  readonly stats: CheckStats;
+}
+
+export interface CheckInput {
+  readonly db: Queryable;
+  /** Every request the recording mock received. */
+  readonly deliveries: readonly Delivery[];
+  /** The value the mock applied for each idempotency key. */
+  readonly applied: ReadonlyMap<string, number>;
+}
+
+const FINAL = new Set(["succeeded", "failed", "cancelled"]);
+const MOCK_CALL = /^call-\d+$/;
+
+interface RunRow {
+  id: string;
+  status: string;
+  workflow_name: string;
+  input: unknown;
+  output: unknown;
+  claims: number;
+  recoveries: number;
+}
+interface EventRow {
+  run_id: string;
+  type: string;
+  seq: number | null;
+  fencing_token: string | null;
+}
+interface StepRow {
+  run_id: string;
+  seq: number;
+  name: string;
+  status: string;
+  output: unknown;
+}
+
+/** Reads the whole database and the mock's log after the faults stop, and lists every broken invariant. */
+export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
+  const { db } = input;
+  const runs = (
+    await db.query<RunRow>("select id, status, workflow_name, input, output, claims, recoveries from tenaz.runs order by created_at, id")
+  ).rows;
+  const events = (
+    await db.query<EventRow>(
+      `select run_id, type, seq, fencing_token from tenaz.history
+       where type in ('run_claimed', 'step_completed', 'step_failed', 'lease_lost')
+       order by run_id, id`,
+    )
+  ).rows;
+  const steps = (await db.query<StepRow>("select run_id, seq, name, status, output from tenaz.steps order by run_id, seq")).rows;
+
+  const violations: Violation[] = [];
+  const workflowOf = new Map(runs.map((r) => [r.id, r.workflow_name]));
+
+  for (const run of runs) {
+    if (!FINAL.has(run.status)) {
+      violations.push({ invariant: "I1", runId: run.id, detail: `the run is ${run.status}, not in a final state` });
+      continue;
+    }
+    const expected = expectedOutput(run.workflow_name, decode(run.input));
+    if (expected === undefined) continue;
+    if (run.status !== "succeeded") {
+      violations.push({ invariant: "I4", runId: run.id, detail: `the run ended ${run.status}; an undisturbed run succeeds` });
+    } else if (!isDeepStrictEqual(decode(run.output), expected)) {
+      violations.push({
+        invariant: "I4",
+        runId: run.id,
+        detail: `output ${inspect(decode(run.output))} differs from the undisturbed ${inspect(expected)}`,
+      });
+    }
+  }
+
+  const eventsByRun = groupBy(events, (e) => e.run_id);
+  const stepKeys = new Set(steps.map((s) => `${s.run_id}:${s.seq}`));
+  const savedEvents = new Set<string>();
+  for (const [runId, runEvents] of eventsByRun) {
+    let token: string | null = null;
+    const saves = new Map<number, number>();
+    for (const event of runEvents) {
+      if (event.type === "run_claimed") {
+        token = event.fencing_token;
+      } else if ((event.type === "step_completed" || event.type === "step_failed") && event.seq !== null) {
+        const count = (saves.get(event.seq) ?? 0) + 1;
+        saves.set(event.seq, count);
+        savedEvents.add(`${runId}:${event.seq}`);
+        if (count === 2) {
+          violations.push({ invariant: "I2", runId, detail: `step ${event.seq} was saved more than once` });
+        }
+        if (event.fencing_token !== token) {
+          violations.push({
+            invariant: "I3",
+            runId,
+            detail: `step ${event.seq} was saved with token ${event.fencing_token ?? "none"} while the run's token was ${token ?? "none"}`,
+          });
+        }
+      }
+    }
+  }
+  for (const key of stepKeys) {
+    if (!savedEvents.has(key)) {
+      violations.push({ invariant: "I2", runId: key.slice(0, key.lastIndexOf(":")), detail: `checkpoint ${key} has no history event` });
+    }
+  }
+
+  const delivered = new Set(input.deliveries.map((d) => d.key));
+  for (const step of steps) {
+    if (step.status !== "completed" || !MOCK_CALL.test(step.name)) continue;
+    if (workflowOf.get(step.run_id) !== "chaos.linear") continue;
+    const key = `${step.run_id}:${step.seq}`;
+    if (!delivered.has(key)) {
+      violations.push({ invariant: "I6", runId: step.run_id, detail: `${key} was never delivered to the service` });
+      continue;
+    }
+    const saved = decode(step.output);
+    const applied = input.applied.get(key);
+    if (applied !== saved) {
+      violations.push({
+        invariant: "I6",
+        runId: step.run_id,
+        detail: `${key}: the service applied ${String(applied)} but the checkpoint saved ${inspect(saved)}`,
+      });
+    }
+  }
+
+  const byStatus: Record<string, number> = {};
+  for (const run of runs) byStatus[run.status] = (byStatus[run.status] ?? 0) + 1;
+
+  return {
+    ok: violations.length === 0,
+    violations,
+    stats: {
+      runs: runs.length,
+      byStatus,
+      checkpoints: steps.length,
+      claims: sum(runs.map((r) => r.claims)),
+      recoveries: sum(runs.map((r) => r.recoveries)),
+      leaseLost: events.filter((e) => e.type === "lease_lost").length,
+      deliveries: input.deliveries.length,
+      duplicateDeliveries: input.deliveries.filter((d) => d.duplicate).length,
+    },
+  };
+}
+
+function groupBy<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const k = key(item);
+    const list = groups.get(k);
+    if (list) list.push(item);
+    else groups.set(k, [item]);
+  }
+  return groups;
+}
+
+function sum(values: readonly number[]): number {
+  return values.reduce((a, b) => a + b, 0);
+}
