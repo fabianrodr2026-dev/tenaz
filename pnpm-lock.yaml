@@ -216,7 +216,33 @@ importers:
         specifier: workspace:*
         version: link:../../packages/sdk
 
-  chaos/harness: {}
+  chaos/harness:
+    dependencies:
+      '@tenaz/chaos-checker':
+        specifier: workspace:*
+        version: link:../checker
+      '@tenaz/chaos-workloads':
+        specifier: workspace:*
+        version: link:../workloads
+      '@tenaz/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@tenaz/migrations':
+        specifier: workspace:*
+        version: link:../../packages/migrations
+      '@tenaz/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@tenaz/testkit':
+        specifier: workspace:*
+        version: link:../../packages/testkit
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
 
   chaos/workloads:
     dependencies:

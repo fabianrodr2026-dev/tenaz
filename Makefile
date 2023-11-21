@@ -1,5 +1,5 @@
 # Development tasks. Without make (for example on Windows), run the pnpm scripts they call.
-.PHONY: install up down migrate typecheck lint test-fast test check
+.PHONY: install up down migrate typecheck lint test-fast test check chaos
 
 install:
 	pnpm install --frozen-lockfile
@@ -26,3 +26,7 @@ test:
 	pnpm test
 
 check: typecheck lint test
+
+# One chaos run: make chaos SEED=123 (a random seed when SEED is not set)
+chaos:
+	pnpm chaos $(if $(SEED),--seed $(SEED),)

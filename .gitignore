@@ -15,3 +15,6 @@ __pycache__/
 *.md
 docs/
 features.json
+
+# Chaos reports
+chaos/reports/
