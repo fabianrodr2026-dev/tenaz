@@ -79,6 +79,26 @@ export async function checkpoint(db: Queryable, params: CheckpointParams): Promi
   return rows[0] ? { encodedOutput: rows[0].output } : null;
 }
 
+export interface AttemptRecord {
+  /** Attempts used so far. */
+  readonly attempts: number;
+  readonly lastError: SerializedError;
+  readonly lastFailedAt: Date;
+}
+
+/** Failed attempts per step sequence number, for steps that have any. */
+export async function loadAttempts(db: Queryable, runId: string): Promise<Map<number, AttemptRecord>> {
+  const { rows } = await db.query<{ seq: number; attempt: number; error: unknown; failed_at: Date }>(sql("load_attempts"), [
+    runId,
+  ]);
+  return new Map(
+    rows.map((row) => [
+      row.seq,
+      { attempts: row.attempt, lastError: decode(row.error) as SerializedError, lastFailedAt: row.failed_at },
+    ]),
+  );
+}
+
 /** Records a failed attempt of a step. Returns the attempt number, or null when the lease is gone. */
 export async function recordAttempt(
   db: Queryable,

@@ -1,6 +1,7 @@
 export { claimRuns, type ClaimedRun, type ClaimParams, type WorkflowRef } from "./claim.ts";
 export { decode, encode, encodeText, type Json } from "./codec.ts";
 export { isUuid, type Queryable } from "./db.ts";
+export { parseDuration, type Duration } from "./duration.ts";
 export { SerializationError, serializeError, TenazError, type SerializedError } from "./errors.ts";
 export {
   finishRun,
@@ -8,11 +9,13 @@ export {
   reapExpiredLeases,
   recordHistory,
   releaseRun,
+  suspendRun,
   type FinishParams,
   type HeartbeatResult,
   type HistoryEvent,
   type LeaseRef,
   type ReapedRun,
+  type SuspendParams,
 } from "./leases.ts";
 export {
   ensureTenant,
@@ -26,8 +29,10 @@ export {
 } from "./runs.ts";
 export {
   checkpoint,
+  loadAttempts,
   loadSteps,
   recordAttempt,
+  type AttemptRecord,
   type CheckpointParams,
   type StepKind,
   type StepRecord,

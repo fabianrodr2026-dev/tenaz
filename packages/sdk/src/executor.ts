@@ -1,12 +1,14 @@
 import {
   decode,
   finishRun,
+  loadAttempts,
   loadSteps,
   recordHistory,
   releaseRun,
   SerializationError,
   serializeError,
   type ClaimedRun,
+  type AttemptRecord,
   type Queryable,
   type StepRecord,
 } from "@tenaz/core";
@@ -19,15 +21,18 @@ import type { WorkflowRegistry } from "./workflow.ts";
  * - succeeded / failed: the run reached a final state.
  * - lease_lost: another worker owns the run now; this one wrote nothing after losing it.
  * - stopped: the worker is shutting down; it gives the run back.
+ * - suspended: the run gave up its lease to wait (a long retry delay, a sleep, a signal or a child).
  * - abandoned: Tenaz's database failed mid-way; the lease will expire and the reaper recovers the run.
  */
-export type RunOutcome = "succeeded" | "failed" | "lease_lost" | "stopped" | "abandoned";
+export type RunOutcome = "succeeded" | "failed" | "suspended" | "lease_lost" | "stopped" | "abandoned";
 
 export interface ExecutorDeps {
   readonly db: Queryable;
   readonly workerId: string;
   readonly registry: WorkflowRegistry;
   readonly logger: Logger;
+  /** Retry delays longer than this sleep in the database instead of in memory. Defaults to 5 s. */
+  readonly longRetryDelayMs?: number;
 }
 
 type Settled = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown };
@@ -46,8 +51,9 @@ export async function executeRun(claimed: ClaimedRun, deps: ExecutorDeps, signal
   }
 
   let steps: StepRecord[];
+  let attempts: Map<number, AttemptRecord>;
   try {
-    steps = await loadSteps(db, claimed.id);
+    [steps, attempts] = await Promise.all([loadSteps(db, claimed.id), loadAttempts(db, claimed.id)]);
   } catch (error) {
     logger.warn("could not load the run's steps; the reaper will recover it", { ...fields, error });
     return "abandoned";
@@ -61,7 +67,9 @@ export async function executeRun(claimed: ClaimedRun, deps: ExecutorDeps, signal
     workflowName: claimed.workflowName,
     workflowVersion: claimed.workflowVersion,
     steps,
+    attempts,
     signal,
+    ...(deps.longRetryDelayMs === undefined ? {} : { longRetryDelayMs: deps.longRetryDelayMs }),
   });
 
   let result: Settled;
@@ -80,6 +88,7 @@ export async function executeRun(claimed: ClaimedRun, deps: ExecutorDeps, signal
     return "abandoned";
   }
   if (problem?.kind === "lease_lost") return noteLeaseLost(problem.error.message);
+  if (problem?.kind === "suspended") return "suspended";
   if (signal?.aborted) {
     if (signal.reason instanceof WorkerStoppingError) return "stopped";
     return noteLeaseLost("aborted by the worker");

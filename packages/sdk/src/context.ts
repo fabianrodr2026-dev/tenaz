@@ -4,12 +4,23 @@ import {
   recordAttempt,
   SerializationError,
   serializeError,
+  suspendRun,
+  type AttemptRecord,
   type Queryable,
   type SerializedError,
   type StepKind,
   type StepRecord,
+  type SuspendParams,
 } from "@tenaz/core";
-import { EngineUnavailableError, LeaseLostError, NonDeterminismError, StepError } from "./errors.ts";
+import {
+  EngineUnavailableError,
+  LeaseLostError,
+  NonDeterminismError,
+  NonRetryableError,
+  RunSuspendedError,
+  StepError,
+} from "./errors.ts";
+import { backoffDelay, resolveRetryPolicy, type RetryOptions } from "./retry.ts";
 
 export interface StepInfo {
   /** `<runId>:<seq>`. The same on every attempt and replay; send it to services that deduplicate. */
@@ -20,6 +31,8 @@ export interface StepInfo {
   readonly signal: AbortSignal;
 }
 
+export type StepOptions = RetryOptions;
+
 /** What a workflow function receives. Every call takes the next sequence number, in call order. */
 export interface WorkflowContext {
   readonly runId: string;
@@ -28,14 +41,16 @@ export interface WorkflowContext {
   /**
    * Runs `fn` once and saves its result. On replay the saved result is returned and `fn` is skipped.
    * At-least-once: if the worker dies after `fn` and before the save, `fn` runs again with the same key.
+   * Failed attempts are retried as `options` says; the last failure is thrown as a StepError.
    */
-  step<T>(name: string, fn: (info: StepInfo) => T | Promise<T>): Promise<Awaited<T>>;
+  step<T>(name: string, fn: (info: StepInfo) => T | Promise<T>, options?: StepOptions): Promise<Awaited<T>>;
 }
 
 export type ContextProblem =
   | { readonly kind: "lease_lost"; readonly error: LeaseLostError }
   | { readonly kind: "engine"; readonly error: EngineUnavailableError }
-  | { readonly kind: "non_determinism"; readonly error: NonDeterminismError };
+  | { readonly kind: "non_determinism"; readonly error: NonDeterminismError }
+  | { readonly kind: "suspended"; readonly error: RunSuspendedError };
 
 export interface RunContextOptions {
   readonly db: Queryable;
@@ -45,6 +60,10 @@ export interface RunContextOptions {
   readonly workflowName: string;
   readonly workflowVersion: string;
   readonly steps: readonly StepRecord[];
+  /** Failed attempts per step, so retries carry on counting after a replay. */
+  readonly attempts?: ReadonlyMap<number, AttemptRecord>;
+  /** Retry delays longer than this release the lease and sleep in the database. Defaults to 5 s. */
+  readonly longRetryDelayMs?: number;
   /** Aborted by the worker: its reason says whether the lease was lost or the worker is stopping. */
   readonly signal?: AbortSignal | undefined;
 }
@@ -60,6 +79,8 @@ export class RunContext implements WorkflowContext {
   readonly #fencingToken: bigint;
   readonly #workerId: string;
   readonly #saved: Map<number, StepRecord>;
+  readonly #attempts: ReadonlyMap<number, AttemptRecord>;
+  readonly #longRetryDelayMs: number;
   readonly #internal = new AbortController();
   #nextSeq = 1;
   #problem: ContextProblem | undefined;
@@ -72,6 +93,8 @@ export class RunContext implements WorkflowContext {
     this.#fencingToken = options.fencingToken;
     this.#workerId = options.workerId;
     this.#saved = new Map(options.steps.map((s) => [s.seq, s]));
+    this.#attempts = options.attempts ?? new Map();
+    this.#longRetryDelayMs = options.longRetryDelayMs ?? 5_000;
     this.signal = options.signal ? AbortSignal.any([options.signal, this.#internal.signal]) : this.#internal.signal;
   }
 
@@ -80,7 +103,7 @@ export class RunContext implements WorkflowContext {
     return this.#problem;
   }
 
-  async step<T>(name: string, fn: (info: StepInfo) => T | Promise<T>): Promise<Awaited<T>> {
+  async step<T>(name: string, fn: (info: StepInfo) => T | Promise<T>, options?: StepOptions): Promise<Awaited<T>> {
     requireStepName(name);
     const seq = this.#nextSeq++;
     const saved = this.#replayed(seq, name, "step");
@@ -89,30 +112,45 @@ export class RunContext implements WorkflowContext {
       throw new StepError(name, seq, saved.error ?? { name: "Error", message: "The step failed" });
     }
 
+    const policy = resolveRetryPolicy(options);
     this.#throwIfStopped();
-    let output: Awaited<T>;
-    try {
-      output = await untilAborted(
-        Promise.resolve().then(() => fn({ idempotencyKey: `${this.runId}:${seq}`, attempt: 1, signal: this.signal })),
-        this.signal,
-      );
-    } catch (error) {
-      this.#throwIfStopped();
-      return this.#failStep(seq, name, serializeError(error));
-    }
-    this.#throwIfStopped();
+    const previous = this.#attempts.get(seq);
+    // A worker died after recording the last allowed attempt but before saving the failure.
+    if (previous && previous.attempts >= policy.maxAttempts) return this.#saveFailure(seq, name, previous.lastError);
 
-    let written;
-    try {
-      written = await this.#engine(() =>
-        checkpoint(this.#db, { ...this.#lease(), seq, name, kind: "step", status: "completed", output }),
-      );
-    } catch (error) {
-      if (error instanceof SerializationError) return this.#failStep(seq, name, serializeError(error));
-      throw error;
+    for (let attempt = (previous?.attempts ?? 0) + 1; ; attempt++) {
+      let output: Awaited<T>;
+      try {
+        output = await untilAborted(
+          Promise.resolve().then(() => fn({ idempotencyKey: `${this.runId}:${seq}`, attempt, signal: this.signal })),
+          this.signal,
+        );
+      } catch (error) {
+        this.#throwIfStopped();
+        const failure = serializeError(error);
+        await this.#recordAttempt(seq, failure);
+        if (error instanceof NonRetryableError || attempt >= policy.maxAttempts) return this.#saveFailure(seq, name, failure);
+        const delay = backoffDelay(policy, attempt);
+        if (delay > this.#longRetryDelayMs) await this.#suspend({ status: "sleeping", delayMs: delay, reason: "retry" });
+        await sleep(delay, this.signal);
+        continue;
+      }
+      this.#throwIfStopped();
+
+      let written;
+      try {
+        written = await this.#engine(() =>
+          checkpoint(this.#db, { ...this.#lease(), seq, name, kind: "step", status: "completed", output }),
+        );
+      } catch (error) {
+        if (!(error instanceof SerializationError)) throw error;
+        const failure = serializeError(error);
+        await this.#recordAttempt(seq, failure);
+        return this.#saveFailure(seq, name, failure);
+      }
+      if (!written) this.#leaseLost("checkpoint rejected");
+      return decode(written.encodedOutput) as Awaited<T>;
     }
-    if (!written) this.#leaseLost("checkpoint rejected");
-    return decode(written.encodedOutput) as Awaited<T>;
   }
 
   /** Called when the workflow returns: saved steps it never reached mean the code took another path. */
@@ -125,14 +163,26 @@ export class RunContext implements WorkflowContext {
     }
   }
 
-  async #failStep(seq: number, name: string, failure: SerializedError): Promise<never> {
+  async #recordAttempt(seq: number, failure: SerializedError): Promise<void> {
     const attempt = await this.#engine(() => recordAttempt(this.#db, { ...this.#lease(), seq, error: failure }));
     if (attempt === null) this.#leaseLost("attempt rejected");
+  }
+
+  async #saveFailure(seq: number, name: string, failure: SerializedError): Promise<never> {
     const written = await this.#engine(() =>
       checkpoint(this.#db, { ...this.#lease(), seq, name, kind: "step", status: "failed", error: failure }),
     );
     if (!written) this.#leaseLost("checkpoint rejected");
     throw new StepError(name, seq, failure);
+  }
+
+  /** Releases the lease until the wake time and unwinds the workflow. A later claim replays the run. */
+  async #suspend(timing: Pick<SuspendParams, "status" | "reason"> & ({ delayMs: number } | { wakeAt: Date | null })): Promise<never> {
+    const suspended = await this.#engine(() => suspendRun(this.#db, { ...this.#lease(), ...timing }));
+    if (!suspended) this.#leaseLost("suspend rejected");
+    const error = new RunSuspendedError(this.runId, timing.reason);
+    this.#setProblem({ kind: "suspended", error });
+    throw error;
   }
 
   #replayed(seq: number, name: string, kind: StepKind): StepRecord | undefined {
@@ -198,6 +248,22 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
     const onAbort = () => reject(signal.reason as Error);
     signal.addEventListener("abort", onAbort, { once: true });
     work.finally(() => signal.removeEventListener("abort", onAbort)).then(resolve, reject);
+  });
+}
+
+/** Waits `ms`, or rejects with the signal's reason if it aborts first. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason as Error);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason as Error);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
