@@ -39,3 +39,11 @@ export {
   type StepStatus,
   type WrittenCheckpoint,
 } from "./steps.ts";
+export {
+  canConnect,
+  runTransactionalStep,
+  type Connectable,
+  type TransactionalStepParams,
+  type TxClient,
+  type TxOutcome,
+} from "./tx.ts";

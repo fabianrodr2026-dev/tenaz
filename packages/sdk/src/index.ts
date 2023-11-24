@@ -22,7 +22,7 @@ export {
   WorkerStoppingError,
   type SerializedError,
 } from "./errors.ts";
-export type { RunRecord, RunStatus } from "@tenaz/core";
+export type { RunRecord, RunStatus, TxClient } from "@tenaz/core";
 export { executeRun, type ExecutorDeps, type RunOutcome } from "./executor.ts";
 export { consoleLogger, silentLogger, type LogFields, type Logger, type LogLevel } from "./logger.ts";
 export { backoffDelay, resolveRetryPolicy, type BackoffOptions, type RetryOptions, type RetryPolicy } from "./retry.ts";

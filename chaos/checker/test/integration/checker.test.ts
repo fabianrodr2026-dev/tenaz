@@ -1,5 +1,11 @@
-import { createWorkloads, startRecordingMock, type RecordingMock } from "@tenaz/chaos-workloads";
-import { Tenaz, silentLogger } from "@tenaz/sdk";
+import {
+  CHAOS_SCHEMA_SQL,
+  createWorkloads,
+  startRecordingMock,
+  type RecordingMock,
+  type TransferInput,
+} from "@tenaz/chaos-workloads";
+import { Tenaz, silentLogger, type Workflow } from "@tenaz/sdk";
 import { withDatabase, type TestDatabase } from "@tenaz/testkit";
 import { describe, expect, it } from "vitest";
 import { checkInvariants } from "../../src/index.ts";
@@ -97,6 +103,35 @@ describe("checkInvariants", () => {
       await database.pool.query(`update tenaz.runs set output = '{"total": -1}' where id = $1`, [id]);
       const report = await checkInvariants({ db: database.pool, deliveries: mock.deliveries, applied: mock.applied });
       expect(report.violations).toContainEqual(expect.objectContaining({ invariant: "I4", runId: id }));
+    });
+  });
+
+  it("I5: checks that transfers keep the total balance and apply exactly once", async () => {
+    await scenario(async (database, mock) => {
+      await database.pool.query(CHAOS_SCHEMA_SQL);
+      const tenaz = new Tenaz({ pool: database.pool, tenant: "chaos", logger: silentLogger });
+      const { workflows } = createWorkloads({ mockUrl: mock.url });
+      const transfer = workflows.find((w) => w.name === "chaos.transfer") as Workflow<TransferInput, unknown>;
+      void tenaz.worker({ queue: "chaos", workflows, pollMs: 50 }).run();
+      const handles = await Promise.all(
+        [
+          { from: 1, to: 2, amount: 10 },
+          { from: 2, to: 3, amount: 25 },
+          { from: 3, to: 1, amount: 7 },
+        ].map((input) => tenaz.start(transfer, input, { queue: "chaos" })),
+      );
+      await Promise.all(handles.map((h) => h.result({ timeoutMs: 20_000 })));
+      await tenaz.close();
+
+      const clean = await checkInvariants({ db: database.pool, deliveries: [], applied: new Map() });
+      expect(clean.violations).toEqual([]);
+      expect(clean.stats.transfers).toBe(3);
+
+      await database.pool.query("update chaos.accounts set balance = balance + 1 where id = 4");
+      await database.pool.query("insert into chaos.transfer_log (run_id, amount) values ($1, 10)", [handles[0]!.id]);
+      const report = await checkInvariants({ db: database.pool, deliveries: [], applied: new Map() });
+      const i5 = report.violations.filter((v) => v.invariant === "I5").map((v) => v.detail);
+      expect(i5).toEqual([expect.stringContaining("total balance"), expect.stringContaining("applied 2 times")]);
     });
   });
 
