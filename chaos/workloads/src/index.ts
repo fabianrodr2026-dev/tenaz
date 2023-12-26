@@ -1,10 +1,12 @@
 import type { Workflow } from "@tenaz/sdk";
 import { createLinearWorkflow, expectedLinear, type LinearInput } from "./linear.ts";
+import { expectedSleepy, sleepyWorkflow, type SleepyInput } from "./sleepy.ts";
 import { expectedTransfer, transferWorkflow, type TransferInput } from "./transfer.ts";
 
 export { createLinearWorkflow, expectedLinear, type LinearInput, type LinearOutput } from "./linear.ts";
 export { mockClient, startRecordingMock, type Delivery, type RecordingMock, type RecordingMockOptions } from "./mock.ts";
 export { randomFrom, valueFor, type Random } from "./random.ts";
+export { expectedSleepy, sleepyWorkflow, type SleepyInput, type SleepyOutput } from "./sleepy.ts";
 export {
   ACCOUNTS,
   CHAOS_SCHEMA_SQL,
@@ -21,7 +23,7 @@ export interface Workloads {
 
 /** Every chaos workflow, wired to the recording mock at `mockUrl`. The transfer workload needs CHAOS_SCHEMA_SQL. */
 export function createWorkloads(options: { readonly mockUrl: string }): Workloads {
-  return { workflows: [createLinearWorkflow(options.mockUrl), transferWorkflow] };
+  return { workflows: [createLinearWorkflow(options.mockUrl), transferWorkflow, sleepyWorkflow] };
 }
 
 /** The output an undisturbed execution produces, or undefined for workflows without a reference. */
@@ -31,6 +33,8 @@ export function expectedOutput(workflowName: string, input: unknown): unknown {
       return expectedLinear(input as LinearInput);
     case "chaos.transfer":
       return expectedTransfer(input as TransferInput);
+    case "chaos.sleepy":
+      return expectedSleepy(input as SleepyInput);
     default:
       return undefined;
   }

@@ -47,3 +47,11 @@ export {
   type TxClient,
   type TxOutcome,
 } from "./tx.ts";
+export {
+  completeWait,
+  startWait,
+  type CompleteWaitResult,
+  type StartedWait,
+  type StartWaitParams,
+  type WaitKind,
+} from "./waits.ts";
