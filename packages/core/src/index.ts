@@ -1,6 +1,6 @@
 export { claimRuns, type ClaimedRun, type ClaimParams, type WorkflowRef } from "./claim.ts";
 export { decode, encode, encodeText, type Json } from "./codec.ts";
-export { isUuid, type Queryable } from "./db.ts";
+export { canConnect, inTransaction, isUuid, type Connectable, type Queryable } from "./db.ts";
 export { parseDuration, type Duration } from "./duration.ts";
 export { SerializationError, serializeError, TenazError, type SerializedError } from "./errors.ts";
 export {
@@ -40,9 +40,7 @@ export {
   type WrittenCheckpoint,
 } from "./steps.ts";
 export {
-  canConnect,
   runTransactionalStep,
-  type Connectable,
   type TransactionalStepParams,
   type TxClient,
   type TxOutcome,
@@ -55,3 +53,4 @@ export {
   type StartWaitParams,
   type WaitKind,
 } from "./waits.ts";
+export { consumeSignal, sendSignal, suspendWaiting, type ConsumeResult, type SendSignalParams, type SentSignal } from "./signals.ts";

@@ -3,7 +3,7 @@ import { decode, type Queryable } from "@tenaz/core";
 import { inspect, isDeepStrictEqual } from "node:util";
 
 /** The invariants from design section 4.1 that apply to the workloads checked so far. */
-export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I9";
+export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I9";
 
 export interface Violation {
   readonly invariant: Invariant;
@@ -182,6 +182,7 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
   }
 
   const transfers = await checkTransfers(db, runs, violations);
+  await checkSignals(db, steps, violations);
 
   const byStatus: Record<string, number> = {};
   for (const run of runs) byStatus[run.status] = (byStatus[run.status] ?? 0) + 1;
@@ -234,6 +235,47 @@ async function checkTransfers(db: Queryable, runs: readonly RunRow[], violations
     violations.push({ invariant: "I5", runId, detail: `${times} transfers were applied for a run that does not exist` });
   }
   return log.rows.reduce((sum, r) => sum + r.n, 0);
+}
+
+/**
+ * I7: each signal is consumed at most once, by one completed wait step that saved its payload; no wait step
+ * takes two signals; and no wait timed out while a signal for it sat there unconsumed.
+ */
+async function checkSignals(db: Queryable, steps: readonly StepRow[], violations: Violation[]): Promise<void> {
+  const signals = (
+    await db.query<{ id: string; run_id: string; name: string; payload: unknown; consumed_by_seq: number | null; created_at: Date }>(
+      "select id, run_id, name, payload, consumed_by_seq, created_at from tenaz.signals order by run_id, created_at",
+    )
+  ).rows;
+  const stepByKey = new Map(steps.map((s) => [`${s.run_id}:${s.seq}`, s]));
+
+  const consumedBy = new Map<string, number>();
+  for (const signal of signals) {
+    if (signal.consumed_by_seq === null) continue;
+    const key = `${signal.run_id}:${signal.consumed_by_seq}`;
+    consumedBy.set(key, (consumedBy.get(key) ?? 0) + 1);
+    const step = stepByKey.get(key);
+    if (!step || step.kind !== "wait" || step.status !== "completed") {
+      violations.push({ invariant: "I7", runId: signal.run_id, detail: `signal ${signal.id} was consumed by step ${signal.consumed_by_seq}, which is not a completed wait` });
+    } else if (!isDeepStrictEqual(step.output, signal.payload)) {
+      violations.push({ invariant: "I7", runId: signal.run_id, detail: `wait ${step.seq} saved a different value than signal ${signal.id} carried` });
+    }
+  }
+  for (const [key, count] of consumedBy) {
+    if (count > 1) {
+      violations.push({ invariant: "I7", runId: key.slice(0, key.lastIndexOf(":")), detail: `wait ${key} consumed ${count} signals` });
+    }
+  }
+
+  for (const step of steps) {
+    if (step.kind !== "wait" || step.status !== "completed" || step.output !== null || !step.wake_at) continue;
+    const missed = signals.find(
+      (s) => s.run_id === step.run_id && s.name === step.name && s.consumed_by_seq === null && s.created_at < step.wake_at!,
+    );
+    if (missed) {
+      violations.push({ invariant: "I7", runId: step.run_id, detail: `wait ${step.seq} timed out although signal ${missed.id} had arrived` });
+    }
+  }
 }
 
 function groupBy<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {

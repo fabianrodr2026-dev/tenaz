@@ -3,6 +3,7 @@ import {
   createWorkloads,
   startRecordingMock,
   type RecordingMock,
+  type SignalInput,
   type SleepyInput,
   type TransferInput,
 } from "@tenaz/chaos-workloads";
@@ -150,6 +151,28 @@ describe("checkInvariants", () => {
       await database.pool.query("update tenaz.steps set completed_at = wake_at - interval '10 ms' where run_id = $1 and kind = 'sleep'", [run.id]);
       const report = await checkInvariants({ db: database.pool, deliveries: [], applied: new Map() });
       expect(report.violations).toEqual([expect.objectContaining({ invariant: "I9", runId: run.id })]);
+    });
+  });
+
+  it("I7: checks that each signal is consumed once, by a wait that saved its payload", async () => {
+    await scenario(async (database, mock) => {
+      const tenaz = new Tenaz({ pool: database.pool, tenant: "chaos", logger: silentLogger });
+      const { workflows } = createWorkloads({ mockUrl: mock.url });
+      const signalled = workflows.find((w) => w.name === "chaos.signal") as Workflow<SignalInput, unknown>;
+      void tenaz.worker({ queue: "chaos", workflows, pollMs: 50 }).run();
+      const run = await tenaz.start(signalled, { value: 9 }, { queue: "chaos" });
+      await tenaz.signal(run.id, "go", { value: 9 }, { dedupKey: "go" });
+      await run.result({ timeoutMs: 20_000 });
+      await tenaz.close();
+
+      expect((await checkInvariants({ db: database.pool, deliveries: [], applied: new Map() })).violations).toEqual([]);
+      await database.pool.query(
+        "insert into tenaz.signals (run_id, name, payload, consumed_by_seq) values ($1, 'go', '{\"value\": 9}', 1)",
+        [run.id],
+      );
+      const report = await checkInvariants({ db: database.pool, deliveries: [], applied: new Map() });
+      const details = report.violations.filter((v) => v.invariant === "I7").map((v) => v.detail);
+      expect(details).toEqual([expect.stringContaining("2 signals")]);
     });
   });
 
