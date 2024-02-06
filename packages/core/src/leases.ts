@@ -41,9 +41,13 @@ export async function heartbeat(
 
 /** Recovers runs whose lease expired. Any worker may call it, as often as it likes. */
 export async function reapExpiredLeases(db: Queryable, options: { readonly limit?: number } = {}): Promise<ReapedRun[]> {
-  const { rows } = await db.query<{ id: string; status: "pending" | "failed"; recoveries: number }>(sql("reaper"), [
-    options.limit ?? 100,
-  ]);
+  const { rows } = await db.query<{ id: string; status: "pending" | "failed"; recoveries: number; parent_run_id: string | null }>(
+    sql("reaper"),
+    [options.limit ?? 100],
+  );
+  for (const row of rows) {
+    if (row.status === "failed" && row.parent_run_id) await db.query(sql("wake_run"), [row.parent_run_id, "child " + row.id]);
+  }
   return rows.map((row) => ({ runId: row.id, status: row.status, recoveries: row.recoveries }));
 }
 
@@ -51,7 +55,7 @@ export async function reapExpiredLeases(db: Queryable, options: { readonly limit
 export async function finishRun(db: Queryable, params: FinishParams): Promise<boolean> {
   const output = params.status === "succeeded" ? encodeText(params.output) : null;
   const error = params.status === "succeeded" ? null : encodeText(params.error);
-  const { rows } = await db.query(sql("finish_run"), [
+  const { rows } = await db.query<{ id: string; parent_run_id: string | null }>(sql("finish_run"), [
     params.runId,
     params.fencingToken,
     params.status,
@@ -59,7 +63,11 @@ export async function finishRun(db: Queryable, params: FinishParams): Promise<bo
     error,
     params.workerId ?? null,
   ]);
-  return rows.length > 0;
+  const finished = rows[0];
+  if (!finished) return false;
+  // A parent waiting for this run is woken. Its own decision to wait re-checks its children under its lock.
+  if (finished.parent_run_id) await db.query(sql("wake_run"), [finished.parent_run_id, `child ${params.runId}`]);
+  return true;
 }
 
 export type SuspendParams = LeaseRef & {

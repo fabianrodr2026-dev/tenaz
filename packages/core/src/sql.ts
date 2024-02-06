@@ -2,11 +2,14 @@ import { readFileSync } from "node:fs";
 
 /** Every statement the engine runs. Each name is a file in ./sql/. */
 export type SqlName =
+  | "any_finished_child"
   | "any_unconsumed_signal"
   | "checkpoint"
   | "claim"
   | "complete_wait"
   | "ensure_tenant"
+  | "fail_wait"
+  | "find_child"
   | "find_run_by_key"
   | "find_signal_by_dedup"
   | "finish_run"
@@ -25,10 +28,12 @@ export type SqlName =
   | "record_attempt"
   | "record_history"
   | "release_run"
+  | "start_child"
   | "start_run"
   | "start_wait"
   | "suspend_run"
   | "tx_guard"
+  | "wake_run"
   | "wake_waiting_run";
 
 const cache = new Map<SqlName, string>();

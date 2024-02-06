@@ -54,3 +54,4 @@ export {
   type WaitKind,
 } from "./waits.ts";
 export { consumeSignal, sendSignal, suspendWaiting, type ConsumeResult, type SendSignalParams, type SentSignal } from "./signals.ts";
+export { checkChild, startChild, wakeRun, type CheckChildResult, type StartChildParams, type StartChildResult } from "./children.ts";

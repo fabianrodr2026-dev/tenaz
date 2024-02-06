@@ -18,11 +18,11 @@ with expired as (
       recoveries  = r.recoveries + 1,
       lease_owner = null, lease_expires_at = null, available_at = now()
   from expired where r.id = expired.id
-  returning r.id, r.tenant_id, r.status, r.recoveries, r.fencing_token
+  returning r.id, r.tenant_id, r.status, r.recoveries, r.fencing_token, r.parent_run_id
 ), logged as (
   insert into tenaz.history (tenant_id, run_id, type, fencing_token, data)
   select tenant_id, id, case when status = 'failed' then 'run_failed' else 'run_recovered' end, fencing_token,
          jsonb_build_object('reason', 'lease_expired', 'recoveries', recoveries)
   from reaped
 )
-select id, status, recoveries from reaped;
+select id, status, recoveries, parent_run_id from reaped;

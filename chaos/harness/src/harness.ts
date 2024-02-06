@@ -103,7 +103,9 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
     pool = new pg.Pool({ connectionString: url, max: 6 });
     pool.on("error", () => {});
     const tenaz = new Tenaz({ pool, tenant: "chaos" });
-    const linear = createWorkloads({ mockUrl: mock.url }).workflows[0] as Workflow<LinearInput, unknown>;
+    const workloads = createWorkloads({ mockUrl: mock.url }).workflows;
+    const linear = workloads[0] as Workflow<LinearInput, unknown>;
+    const parent = workloads.find((w) => w.name === "chaos.parent") as Workflow<LinearInput, unknown>;
 
     for (let i = 0; i < settings.workers; i++) {
       const worker = new WorkerProcess(`worker-${i}`, {
@@ -123,7 +125,8 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
       leaseMs: settings.leaseMs,
       kinds: settings.faults,
     });
-    // 40% linear runs (ctx.step against the mock), 30% bank transfers (ctx.tx), 15% sleeps, 15% signals.
+    // 35% linear runs (ctx.step against the mock), 25% bank transfers (ctx.tx), 15% sleeps, 15% signals,
+    // 10% parents that run a linear run as their child.
     const signals: Promise<unknown>[] = [];
     const runPlan = Array.from({ length: settings.runs }, (_, i) => {
       const atMs = Math.round(random.next() * settings.durationMs * 0.7);
@@ -144,11 +147,15 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
           },
         };
       }
-      if (kind < 0.3) {
+      if (kind < 0.25) {
+        const input: LinearInput = { steps: random.int(2, 5), seed: random.int(1, 1_000_000) };
+        return { atMs, start: () => tenaz.start(parent, input, { queue: QUEUE, idempotencyKey }) };
+      }
+      if (kind < 0.4) {
         const input: SleepyInput = { value: random.int(1, 1_000), napMs: random.int(100, 1_500) };
         return { atMs, start: () => tenaz.start(sleepyWorkflow, input, { queue: QUEUE, idempotencyKey }) };
       }
-      if (kind < 0.6) {
+      if (kind < 0.65) {
         const from = random.int(1, ACCOUNTS);
         const to = 1 + ((from + random.int(0, ACCOUNTS - 2)) % ACCOUNTS);
         const input: TransferInput = { from, to, amount: random.int(1, 50) };
