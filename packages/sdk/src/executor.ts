@@ -13,7 +13,7 @@ import {
   type StepRecord,
 } from "@tenaz/core";
 import { RunContext } from "./context.ts";
-import { WorkerStoppingError } from "./errors.ts";
+import { CancelledError, WorkerStoppingError } from "./errors.ts";
 import type { Logger } from "./logger.ts";
 import type { WorkflowRegistry } from "./workflow.ts";
 
@@ -21,10 +21,11 @@ import type { WorkflowRegistry } from "./workflow.ts";
  * - succeeded / failed: the run reached a final state.
  * - lease_lost: another worker owns the run now; this one wrote nothing after losing it.
  * - stopped: the worker is shutting down; it gives the run back.
+ * - cancelled: the run was asked to cancel, and has ended as cancelled.
  * - suspended: the run gave up its lease to wait (a long retry delay, a sleep, a signal or a child).
  * - abandoned: Tenaz's database failed mid-way; the lease will expire and the reaper recovers the run.
  */
-export type RunOutcome = "succeeded" | "failed" | "suspended" | "lease_lost" | "stopped" | "abandoned";
+export type RunOutcome = "succeeded" | "failed" | "cancelled" | "suspended" | "lease_lost" | "stopped" | "abandoned";
 
 export interface ExecutorDeps {
   readonly db: Queryable;
@@ -38,7 +39,12 @@ export interface ExecutorDeps {
 type Settled = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown };
 
 /** Executes one claimed run from the top, replaying its saved steps, and moves it to its next state. */
-export async function executeRun(claimed: ClaimedRun, deps: ExecutorDeps, signal?: AbortSignal): Promise<RunOutcome> {
+export async function executeRun(
+  claimed: ClaimedRun,
+  deps: ExecutorDeps,
+  signal?: AbortSignal,
+  cancelSignal?: AbortSignal,
+): Promise<RunOutcome> {
   const { db, workerId, registry, logger } = deps;
   const lease = { runId: claimed.id, fencingToken: claimed.fencingToken, workerId };
   const fields = { runId: claimed.id, workflow: claimed.workflowName, version: claimed.workflowVersion, token: claimed.fencingToken };
@@ -69,6 +75,8 @@ export async function executeRun(claimed: ClaimedRun, deps: ExecutorDeps, signal
     steps,
     attempts,
     signal,
+    cancelRequested: claimed.cancelRequested,
+    cancelSignal,
     ...(deps.longRetryDelayMs === undefined ? {} : { longRetryDelayMs: deps.longRetryDelayMs }),
   });
 
@@ -96,6 +104,18 @@ export async function executeRun(claimed: ClaimedRun, deps: ExecutorDeps, signal
     return noteLeaseLost("aborted by the worker");
   }
   if (problem?.kind === "non_determinism") result = { ok: false, error: problem.error };
+
+  if (ctx.cancelDelivered && problem?.kind !== "non_determinism") {
+    try {
+      const finished = await finishRun(db, { ...lease, status: "cancelled", error: serializeError(new CancelledError()) });
+      if (!finished) return noteLeaseLost("finish rejected");
+    } catch (error) {
+      logger.warn("could not finish the run; the reaper will recover it", { ...fields, error });
+      return "abandoned";
+    }
+    logger.debug("run cancelled", fields);
+    return "cancelled";
+  }
 
   try {
     let finished: boolean;

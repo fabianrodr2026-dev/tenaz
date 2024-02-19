@@ -1,5 +1,6 @@
-import { encodeText } from "./codec.ts";
+import { encode, encodeText } from "./codec.ts";
 import type { Queryable } from "./db.ts";
+import type { SerializedError } from "./errors.ts";
 import type { LeaseRef } from "./leases.ts";
 import { sql } from "./sql.ts";
 
@@ -52,6 +53,24 @@ export async function completeWait(
   params: LeaseRef & { readonly workerId?: string | null; readonly seq: number; readonly output: unknown; readonly onlyIfDue: boolean },
 ): Promise<CompleteWaitResult> {
   return completeWaitEncoded(db, params, encodeText(params.output));
+}
+
+/**
+ * Fails a pending wait step: a child that failed, or a wait interrupted by cancellation. Replay throws the
+ * same error again. Returns false when the lease is gone.
+ */
+export async function failWait(
+  db: Queryable,
+  params: LeaseRef & { readonly workerId?: string | null; readonly seq: number; readonly error: SerializedError },
+): Promise<boolean> {
+  const { rows } = await db.query<{ owned: number }>(sql("fail_wait"), [
+    params.runId,
+    params.fencingToken,
+    params.seq,
+    JSON.stringify(encode(params.error)),
+    params.workerId ?? null,
+  ]);
+  return (rows[0]?.owned ?? 0) > 0;
 }
 
 /** completeWait with an output that is already encoded, e.g. a signal's stored payload. */

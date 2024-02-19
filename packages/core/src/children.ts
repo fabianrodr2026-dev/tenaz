@@ -1,11 +1,11 @@
-import { decode, encode, encodeText } from "./codec.ts";
+import { decode, encodeText } from "./codec.ts";
 import { inTransaction, type Connectable, type Queryable } from "./db.ts";
 import type { SerializedError } from "./errors.ts";
 import type { LeaseRef } from "./leases.ts";
 import { FINAL_STATUSES, type RunStatus } from "./runs.ts";
 import { sql } from "./sql.ts";
 import { checkpoint } from "./steps.ts";
-import { completeWaitEncoded, startWait } from "./waits.ts";
+import { completeWaitEncoded, failWait, startWait } from "./waits.ts";
 
 export type StartChildParams = LeaseRef & {
   readonly workerId?: string | null;
@@ -98,7 +98,7 @@ export async function checkChild(
     }
     const error = (child.error === null ? null : decode(child.error)) as SerializedError | null;
     const failure: SerializedError = error ?? { name: "Error", message: `The child run was ${child.status}` };
-    await client.query(sql("fail_wait"), [params.runId, params.fencingToken, params.seq, JSON.stringify(encode(failure)), params.workerId ?? null]);
+    await failWait(client, { ...params, error: failure });
     return { status: "failed", childStatus: child.status, error: failure };
   });
 }

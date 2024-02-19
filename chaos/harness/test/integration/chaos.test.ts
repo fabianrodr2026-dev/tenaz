@@ -36,8 +36,9 @@ describe("runChaos", () => {
     expect(report.check.violations).toEqual([]);
     expect(report.settled).toBe(true);
     expect(report.check.ok).toBe(true);
-    // Parents start children, so there are more runs than the 40 the harness started; all must succeed.
-    expect(report.check.stats.byStatus).toEqual({ succeeded: report.check.stats.runs });
+    // Parents start children, so there are more runs than the 40 the harness started.
+    // Every run ends as its workload expects (the checker requires cancelled runs to be cancelled).
+    expect(Object.keys(report.check.stats.byStatus).filter((s) => s !== "succeeded" && s !== "cancelled")).toEqual([]);
     expect(report.check.stats.runs).toBeGreaterThanOrEqual(40);
     expect(report.faults.filter((f) => f.kind === "kill").length).toBeGreaterThan(0);
     expect(report.faults.filter((f) => f.kind === "pause").length).toBeGreaterThan(0);
@@ -59,7 +60,8 @@ describe("runChaos", () => {
     expect(report.settled).toBe(true);
     expect(report.faults.filter((f) => f.kind === "restart-postgres" && !f.skipped).length).toBeGreaterThan(0);
     expect(report.check.stats.accepted).toBe(20);
-    expect(report.check.stats.byStatus).toEqual({ succeeded: report.check.stats.runs });
+    // Every run ends as its workload expects (the checker requires cancelled runs to be cancelled).
+    expect(Object.keys(report.check.stats.byStatus).filter((s) => s !== "succeeded" && s !== "cancelled")).toEqual([]);
     expect(report.unexpectedExits).toEqual([]);
   });
 });

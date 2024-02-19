@@ -1,4 +1,4 @@
-import { ACCOUNTS, expectedOutput, INITIAL_BALANCE, type Delivery } from "@tenaz/chaos-workloads";
+import { ACCOUNTS, EXPECT_CANCELLED, expectedOutput, INITIAL_BALANCE, type Delivery } from "@tenaz/chaos-workloads";
 import { decode, type Queryable } from "@tenaz/core";
 import { inspect, isDeepStrictEqual } from "node:util";
 
@@ -106,6 +106,12 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
     }
     const expected = expectedOutput(run.workflow_name, decode(run.input));
     if (expected === undefined) continue;
+    if (expected === EXPECT_CANCELLED) {
+      if (run.status !== "cancelled") {
+        violations.push({ invariant: "I4", runId: run.id, detail: `the run ended ${run.status}; it was cancelled, so it must end cancelled` });
+      }
+      continue;
+    }
     if (run.status !== "succeeded") {
       violations.push({ invariant: "I4", runId: run.id, detail: `the run ended ${run.status}; an undisturbed run succeeds` });
     } else if (!isDeepStrictEqual(decode(run.output), expected)) {
@@ -178,6 +184,15 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
         runId: step.run_id,
         detail: `${key}: the service applied ${String(applied)} but the checkpoint saved ${inspect(saved)}`,
       });
+    }
+  }
+
+  // A cancelled run releases exactly what it reserved (its cleanup ran once, and only when needed).
+  for (const run of runs) {
+    if (run.workflow_name !== "chaos.cancellable") continue;
+    const names = new Set(steps.filter((s) => s.run_id === run.id && s.status === "completed").map((s) => s.name));
+    if (names.has("reserve") !== names.has("release")) {
+      violations.push({ invariant: "I4", runId: run.id, detail: `reserve saved: ${names.has("reserve")}, release saved: ${names.has("release")}` });
     }
   }
 

@@ -88,6 +88,19 @@ export class RunSuspendedError extends TenazError {
   }
 }
 
+/**
+ * The run was asked to cancel (tenaz.cancel). Thrown into the workflow at its next step boundary, or into the
+ * waits it is blocked on. The workflow may catch it to clean up with more steps; the run still ends cancelled.
+ */
+export class CancelledError extends TenazError {
+  override name = "CancelledError";
+  readonly code = "cancelled";
+
+  constructor(message = "The run was cancelled") {
+    super(message);
+  }
+}
+
 /** A run that was waited on ended as failed or cancelled. */
 export class RunFailedError extends TenazError {
   override name = "RunFailedError";

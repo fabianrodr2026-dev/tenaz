@@ -43,6 +43,8 @@ export interface RunFinished {
 interface Execution {
   readonly run: ClaimedRun;
   readonly controller: AbortController;
+  /** Aborted when a heartbeat shows the run was asked to cancel. */
+  readonly cancel: AbortController;
   readonly startedAt: number;
   lastHeartbeatAt: number;
   done: Promise<RunOutcome>;
@@ -190,6 +192,7 @@ export class Worker {
     const execution: Execution = {
       run,
       controller: new AbortController(),
+      cancel: new AbortController(),
       startedAt: now,
       lastHeartbeatAt: now,
       done: Promise.resolve<RunOutcome>("abandoned"),
@@ -205,6 +208,7 @@ export class Worker {
         ...(this.#longRetryDelayMs === undefined ? {} : { longRetryDelayMs: this.#longRetryDelayMs }),
       },
       execution.controller.signal,
+      execution.cancel.signal,
     )
       .catch((error: unknown): RunOutcome => {
         this.#logger.error("run execution crashed", { runId: run.id, error });
@@ -249,9 +253,11 @@ export class Worker {
       });
       const now = Date.now();
       const owned = new Set(alive.map((a) => a.runId));
+      const cancelRequested = new Set(alive.filter((a) => a.cancelRequested).map((a) => a.runId));
       for (const execution of live) {
         if (owned.has(execution.run.id)) {
           execution.lastHeartbeatAt = now;
+          if (cancelRequested.has(execution.run.id)) execution.cancel.abort();
         } else if (this.#executions.get(execution.run.id) === execution) {
           execution.controller.abort(new LeaseLostError(execution.run.id, "heartbeat"));
         }

@@ -47,6 +47,7 @@ export {
 } from "./tx.ts";
 export {
   completeWait,
+  failWait,
   startWait,
   type CompleteWaitResult,
   type StartedWait,
@@ -55,3 +56,4 @@ export {
 } from "./waits.ts";
 export { consumeSignal, sendSignal, suspendWaiting, type ConsumeResult, type SendSignalParams, type SentSignal } from "./signals.ts";
 export { checkChild, startChild, wakeRun, type CheckChildResult, type StartChildParams, type StartChildResult } from "./children.ts";
+export { isCancelRequested, requestCancel, type CancelResult } from "./cancel.ts";
