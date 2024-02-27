@@ -101,6 +101,20 @@ export class CancelledError extends TenazError {
   }
 }
 
+/** A saga's undo failed while compensating. The other undos still ran; `original` is what started it. */
+export class CompensationError extends TenazError {
+  override name = "CompensationError";
+  readonly original: SerializedError;
+  readonly failures: readonly SerializedError[];
+
+  constructor(original: SerializedError, failures: readonly SerializedError[]) {
+    const list = failures.map((f) => f.message).join("; ");
+    super(`${original.message}; then ${failures.length} ${failures.length === 1 ? "undo" : "undos"} failed: ${list}`);
+    this.original = original;
+    this.failures = failures;
+  }
+}
+
 /** A run that was waited on ended as failed or cancelled. */
 export class RunFailedError extends TenazError {
   override name = "RunFailedError";

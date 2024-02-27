@@ -6,10 +6,11 @@ export {
   type TenazOptions,
   type WaitOptions,
 } from "./client.ts";
-export { CANCEL_MARKER, RunContext, type ChildOptions, type StepInfo, type StepOptions, type WaitForEventOptions, type WorkflowContext } from "./context.ts";
+export { CANCEL_MARKER, RunContext, type ChildOptions, type Saga, type StepInfo, type StepOptions, type WaitForEventOptions, type WorkflowContext } from "./context.ts";
 export {
   CancelledError,
   ChildFailedError,
+  CompensationError,
   EngineUnavailableError,
   LeaseLostError,
   NonDeterminismError,

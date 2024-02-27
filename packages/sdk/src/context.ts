@@ -29,6 +29,7 @@ import {
 import {
   CancelledError,
   ChildFailedError,
+  CompensationError,
   EngineUnavailableError,
   LeaseLostError,
   NonDeterminismError,
@@ -87,6 +88,17 @@ export interface WorkflowContext {
   child<I, O>(name: string, workflow: Workflow<I, O>, input: I, options?: ChildOptions): Promise<O>;
   /** Starts another run without waiting for it, exactly once, and returns its id. */
   start<I, O>(name: string, workflow: Workflow<I, O>, input: I, options?: ChildOptions): Promise<string>;
+  /**
+   * Runs `body` as a saga (design 3.8): after each step, register its undo with saga.add. If the body fails
+   * or the run is cancelled, the undos run in reverse order, each as a durable step, and the error is thrown
+   * again. If an undo fails, the others still run and a CompensationError is thrown.
+   */
+  saga<T>(body: (saga: Saga) => T | Promise<T>): Promise<Awaited<T>>;
+}
+
+export interface Saga {
+  /** Registers the undo for work just done. It runs as a step called `name` if the saga compensates. */
+  add(name: string, undo: (info: StepInfo) => unknown, options?: StepOptions): void;
 }
 
 export interface ChildOptions {
@@ -576,6 +588,33 @@ export class RunContext implements WorkflowContext {
       if (started.status === "lease_lost") this.#leaseLost("run start rejected");
       return started.childRunId;
     });
+  }
+
+  async saga<T>(body: (saga: Saga) => T | Promise<T>): Promise<Awaited<T>> {
+    const undos: { name: string; undo: (info: StepInfo) => unknown; options: StepOptions | undefined }[] = [];
+    const saga: Saga = {
+      add: (name, undo, options) => {
+        requireStepName(name);
+        undos.push({ name, undo, options });
+      },
+    };
+    try {
+      return await body(saga);
+    } catch (error) {
+      // A lost lease or a suspension is not the workflow failing: the run carries on elsewhere or later.
+      if (this.#problem || this.signal.aborted) throw error;
+      const failures: SerializedError[] = [];
+      for (const { name, undo, options } of undos.reverse()) {
+        try {
+          await this.step(name, undo, options);
+        } catch (undoError) {
+          if (this.#problem || this.signal.aborted) throw undoError;
+          failures.push(undoError instanceof StepError ? undoError.failure : serializeError(undoError));
+        }
+      }
+      if (failures.length > 0) throw new CompensationError(serializeError(error), failures);
+      throw error;
+    }
   }
 
   /** Under the parent's lock: the child's result if it has finished. Throws ChildFailedError if it failed. */
