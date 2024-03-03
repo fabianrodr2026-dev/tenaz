@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   canConnect,
   checkpoint,
@@ -94,6 +95,12 @@ export interface WorkflowContext {
    * again. If an undo fails, the others still run and a CompensationError is thrown.
    */
   saga<T>(body: (saga: Saga) => T | Promise<T>): Promise<Awaited<T>>;
+  /** The current time, saved on first execution so a replay gets the same Date. */
+  now(): Promise<Date>;
+  /** A random number in [0, 1), saved so a replay gets the same one. */
+  random(): Promise<number>;
+  /** A random UUID, saved so a replay gets the same one. */
+  uuid(): Promise<string>;
 }
 
 export interface Saga {
@@ -211,6 +218,23 @@ export class RunContext implements WorkflowContext {
 
   async step<T>(name: string, fn: (info: StepInfo) => T | Promise<T>, options?: StepOptions): Promise<Awaited<T>> {
     requireStepName(name);
+    return this.#runStep(name, fn, options);
+  }
+
+  async now(): Promise<Date> {
+    return this.#runStep("$now", () => new Date());
+  }
+
+  async random(): Promise<number> {
+    return this.#runStep("$random", () => Math.random());
+  }
+
+  async uuid(): Promise<string> {
+    return this.#runStep("$uuid", () => randomUUID());
+  }
+
+  /** ctx.step without the name check, for the values Tenaz saves under its own "$" names. */
+  async #runStep<T>(name: string, fn: (info: StepInfo) => T | Promise<T>, options?: StepOptions): Promise<Awaited<T>> {
     const seq = this.#nextSeq++;
     const saved = this.#replayed(seq, name, "step");
     if (saved?.status === "completed") return decode(saved.encodedOutput) as Awaited<T>;
@@ -823,4 +847,5 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 function requireStepName(name: string): void {
   if (typeof name !== "string" || name.trim() === "") throw new TypeError("A step needs a non-empty name");
+  if (name.startsWith("$")) throw new TypeError(`Step names starting with "$" are kept for Tenaz: ${name}`);
 }
