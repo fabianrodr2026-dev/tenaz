@@ -2,12 +2,15 @@ import { readFileSync } from "node:fs";
 
 /** Every statement the engine runs. Each name is a file in ./sql/. */
 export type SqlName =
+  | "advance_schedule"
   | "any_finished_child"
   | "any_unconsumed_signal"
   | "cancel_requested"
   | "checkpoint"
   | "claim"
   | "complete_wait"
+  | "delete_schedule"
+  | "due_schedules"
   | "ensure_tenant"
   | "fail_wait"
   | "find_child"
@@ -15,8 +18,10 @@ export type SqlName =
   | "find_signal_by_dedup"
   | "finish_run"
   | "get_run"
+  | "get_schedule"
   | "heartbeat"
   | "insert_signal"
+  | "list_schedules"
   | "load_attempts"
   | "load_steps"
   | "lock_run"
@@ -31,11 +36,13 @@ export type SqlName =
   | "release_run"
   | "request_cancel"
   | "run_status"
+  | "set_schedule_paused"
   | "start_child"
   | "start_run"
   | "start_wait"
   | "suspend_run"
   | "tx_guard"
+  | "upsert_schedule"
   | "wake_run"
   | "wake_waiting_run";
 

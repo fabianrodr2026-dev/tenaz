@@ -1,9 +1,9 @@
 import { ACCOUNTS, EXPECT_CANCELLED, expectedOutput, INITIAL_BALANCE, type Delivery } from "@tenaz/chaos-workloads";
-import { decode, type Queryable } from "@tenaz/core";
+import { decode, nextFireAfter, type Queryable } from "@tenaz/core";
 import { inspect, isDeepStrictEqual } from "node:util";
 
 /** The invariants from design section 4.1 that apply to the workloads checked so far. */
-export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I9";
+export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I8" | "I9";
 
 export interface Violation {
   readonly invariant: Invariant;
@@ -24,6 +24,8 @@ export interface CheckStats {
   readonly duplicateDeliveries: number;
   /** Transfers applied in the chaos bank (I5). */
   readonly transfers: number;
+  /** Runs started by cron schedules (I8). */
+  readonly scheduledRuns: number;
 }
 
 export interface CheckReport {
@@ -198,6 +200,7 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
 
   const transfers = await checkTransfers(db, runs, violations);
   await checkSignals(db, steps, violations);
+  const scheduledRuns = await checkSchedules(db, violations);
 
   const byStatus: Record<string, number> = {};
   for (const run of runs) byStatus[run.status] = (byStatus[run.status] ?? 0) + 1;
@@ -216,6 +219,7 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
       deliveries: input.deliveries.length,
       duplicateDeliveries: input.deliveries.filter((d) => d.duplicate).length,
       transfers,
+      scheduledRuns,
     },
   };
 }
@@ -291,6 +295,46 @@ async function checkSignals(db: Queryable, steps: readonly StepRow[], violations
       violations.push({ invariant: "I7", runId: step.run_id, detail: `wait ${step.seq} timed out although signal ${missed.id} had arrived` });
     }
   }
+}
+
+/**
+ * I8: exactly one run per schedule slot. The unique idempotency key sched:<id>:<slot> already rules out two runs
+ * for a slot; this checks that every slot is a real slot of the pattern and that slots only move forward.
+ */
+async function checkSchedules(db: Queryable, violations: Violation[]): Promise<number> {
+  const runs = (
+    await db.query<{ id: string; idempotency_key: string }>("select id, idempotency_key from tenaz.runs where idempotency_key like 'sched:%'")
+  ).rows;
+  const schedules = new Map(
+    (await db.query<{ id: string; cron: string; timezone: string }>("select id, cron, timezone from tenaz.schedules")).rows.map((s) => [s.id, s]),
+  );
+  const slots = new Map<string, { runId: string; slot: Date }[]>();
+  for (const run of runs) {
+    const [, scheduleId, ...rest] = run.idempotency_key.split(":");
+    const slot = new Date(rest.join(":"));
+    if (!scheduleId || Number.isNaN(slot.getTime())) {
+      violations.push({ invariant: "I8", runId: run.id, detail: `unreadable schedule key ${run.idempotency_key}` });
+      continue;
+    }
+    const list = slots.get(scheduleId) ?? [];
+    list.push({ runId: run.id, slot });
+    slots.set(scheduleId, list);
+  }
+  for (const [scheduleId, fired] of slots) {
+    const schedule = schedules.get(scheduleId);
+    if (!schedule) continue;
+    fired.sort((a, b) => a.slot.getTime() - b.slot.getTime());
+    for (const [index, { runId, slot }] of fired.entries()) {
+      if (nextFireAfter(schedule.cron, schedule.timezone, new Date(slot.getTime() - 1)).getTime() !== slot.getTime()) {
+        violations.push({ invariant: "I8", runId, detail: `${slot.toISOString()} is not a slot of "${schedule.cron}"` });
+      }
+      const previous = fired[index - 1];
+      if (previous && slot.getTime() === previous.slot.getTime()) {
+        violations.push({ invariant: "I8", runId, detail: `slot ${slot.toISOString()} fired twice` });
+      }
+    }
+  }
+  return runs.length;
 }
 
 function groupBy<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {
