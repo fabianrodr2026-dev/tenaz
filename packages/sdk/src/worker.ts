@@ -1,4 +1,14 @@
-import { canConnect, claimRuns, heartbeat, reapExpiredLeases, releaseRun, runSchedulerTick, type ClaimedRun, type Queryable } from "@tenaz/core";
+import {
+  canConnect,
+  claimRuns,
+  heartbeat,
+  reapExpiredLeases,
+  releaseRun,
+  runSchedulerTick,
+  wakeStrandedRuns,
+  type ClaimedRun,
+  type Queryable,
+} from "@tenaz/core";
 import { randomUUID } from "node:crypto";
 import type { Client } from "pg";
 import { LeaseLostError, WorkerStoppingError } from "./errors.ts";
@@ -299,6 +309,12 @@ export class Worker {
       }
     } catch (error) {
       this.#logger.warn("reaper failed", { error });
+    }
+    try {
+      const woken = await wakeStrandedRuns(this.#db);
+      if (woken.length > 0) this.#logger.warn("woke runs whose wake-up was lost", { count: woken.length });
+    } catch (error) {
+      this.#logger.warn("repair sweep failed", { error });
     }
     if (!this.#scheduler || !canConnect(this.#db)) return;
     try {

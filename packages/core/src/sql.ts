@@ -35,6 +35,7 @@ export type SqlName =
   | "record_history"
   | "release_run"
   | "request_cancel"
+  | "run_parent"
   | "run_status"
   | "set_schedule_paused"
   | "start_child"
@@ -44,6 +45,7 @@ export type SqlName =
   | "tx_guard"
   | "upsert_schedule"
   | "wake_run"
+  | "wake_stranded"
   | "wake_waiting_run";
 
 const cache = new Map<SqlName, string>();
