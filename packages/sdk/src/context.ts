@@ -101,6 +101,14 @@ export interface WorkflowContext {
   random(): Promise<number>;
   /** A random UUID, saved so a replay gets the same one. */
   uuid(): Promise<string>;
+  /**
+   * A version marker (design 3.10): `if (await ctx.patched("add-tax")) { new code } else { old code }`.
+   * A run that reaches this point live saves the marker and takes the new path; a run that already went past
+   * it with older code has something else saved here, gets false and keeps to the old path.
+   */
+  patched(id: string): Promise<boolean>;
+  /** Once no run on the old path is left: accepts a saved marker for `id` and otherwise does nothing. */
+  deprecatePatch(id: string): Promise<void>;
 }
 
 export interface Saga {
@@ -231,6 +239,35 @@ export class RunContext implements WorkflowContext {
 
   async uuid(): Promise<string> {
     return this.#runStep("$uuid", () => randomUUID());
+  }
+
+  async patched(id: string): Promise<boolean> {
+    requireStepName(id);
+    this.#throwIfProblem();
+    const seq = this.#nextSeq;
+    const saved = this.#saved.get(seq);
+    if (saved) {
+      if (saved.kind !== "patch" || saved.name !== id) return false; // an older run: leave its history alone
+      this.#nextSeq++;
+      return true;
+    }
+    this.#nextSeq++;
+    await this.#tracked(async () => {
+      const written = await this.#engine(() =>
+        checkpoint(this.#db, { ...this.#lease(), seq, name: id, kind: "patch", status: "completed", output: true }),
+      );
+      if (!written) this.#leaseLost("patch marker rejected");
+    });
+    return true;
+  }
+
+  // Kept async so it can be awaited like every other ctx call, and change later without breaking callers.
+  // eslint-disable-next-line @typescript-eslint/require-await
+  async deprecatePatch(id: string): Promise<void> {
+    requireStepName(id);
+    this.#throwIfProblem();
+    const saved = this.#saved.get(this.#nextSeq);
+    if (saved?.kind === "patch" && saved.name === id) this.#nextSeq++;
   }
 
   /** ctx.step without the name check, for the values Tenaz saves under its own "$" names. */
