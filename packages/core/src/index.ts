@@ -71,3 +71,4 @@ export {
   type ScheduleRecord,
   type UpsertScheduleParams,
 } from "./schedules.ts";
+export { retryRun, type RetryResult } from "./retry.ts";

@@ -5,11 +5,13 @@ import {
   getSchedule,
   listSchedules,
   requestCancel,
+  retryRun,
   sendSignal,
   setSchedulePaused,
   startRun,
   upsertSchedule,
   type CancelResult,
+  type RetryResult,
   type RunRecord,
   type ScheduleRecord,
   type SentSignal,
@@ -200,6 +202,17 @@ export class Tenaz {
     const schedule = await setSchedulePaused(this.pool, { tenantId: await this.#tenant(), namespace: this.namespace, name, paused });
     if (!schedule) throw new TenazError(`There is no schedule called ${name}`);
     return schedule;
+  }
+
+  /**
+   * Retries a failed run from its last checkpoint (design 3.8): the step that failed, and anything after it, runs
+   * again; earlier steps replay. Does nothing for a run that has not failed.
+   */
+  async retry(runId: string): Promise<RetryResult> {
+    this.#assertOpen();
+    const result = await retryRun(this.pool, { runId });
+    if (!result) throw new RunNotFoundError(runId);
+    return result;
   }
 
   /** Waits for a run to finish and returns its output. */
