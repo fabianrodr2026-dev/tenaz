@@ -75,3 +75,4 @@ export {
 } from "./schedules.ts";
 export { retryRun, type RetryResult } from "./retry.ts";
 export { findTenant, getHistory, type HistoryRecord } from "./history.ts";
+export { queueHealth, type QueueHealth } from "./health.ts";

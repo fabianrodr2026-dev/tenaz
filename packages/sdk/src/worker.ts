@@ -14,6 +14,7 @@ import type { Client } from "pg";
 import { LeaseLostError, WorkerStoppingError } from "./errors.ts";
 import { executeRun, type RunOutcome } from "./executor.ts";
 import { silentLogger, type Logger } from "./logger.ts";
+import type { TenazMetrics } from "./metrics.ts";
 import { WorkflowRegistry, type Workflow } from "./workflow.ts";
 
 export interface WorkerOptions {
@@ -39,6 +40,8 @@ export interface WorkerOptions {
   readonly longRetryDelayMs?: number;
   /** Fire due cron schedules (design 3.9). Defaults to true; safe on every worker at once. */
   readonly scheduler?: boolean;
+  /** Where to count claims, outcomes, durations, lost leases and recoveries. */
+  readonly metrics?: TenazMetrics;
   readonly logger?: Logger;
   readonly onRunFinished?: (event: RunFinished) => void;
   readonly workerId?: string;
@@ -84,6 +87,7 @@ export class Worker {
   readonly #graceMs: number;
   readonly #longRetryDelayMs: number | undefined;
   readonly #scheduler: boolean;
+  readonly #metrics: TenazMetrics | undefined;
   readonly #logger: Logger;
   readonly #onRunFinished: ((event: RunFinished) => void) | undefined;
 
@@ -118,6 +122,7 @@ export class Worker {
     this.#graceMs = options.shutdownGraceMs ?? 10_000;
     this.#longRetryDelayMs = options.longRetryDelayMs;
     this.#scheduler = options.scheduler ?? true;
+    this.#metrics = options.metrics;
     this.queue = options.queue ?? "default";
     this.id = options.workerId ?? randomUUID();
     this.#db = options.db;
@@ -184,6 +189,7 @@ export class Worker {
     const free = this.#concurrency - this.#executions.size;
     if (free <= 0) return;
     let runs: ClaimedRun[];
+    const claimStarted = performance.now();
     try {
       runs = await claimRuns(this.#db, {
         queue: this.queue,
@@ -193,6 +199,7 @@ export class Worker {
         workflows: this.#registry.refs(),
       });
       this.#claimFailures = 0;
+      this.#metrics?.claimLatency.observe((performance.now() - claimStarted) / 1_000);
     } catch (error) {
       this.#claimFailures++;
       this.#logger.warn("claim failed; backing off", { workerId: this.id, error, failures: this.#claimFailures });
@@ -237,6 +244,9 @@ export class Worker {
   }
 
   #reportFinished(execution: Execution, outcome: RunOutcome): void {
+    this.#metrics?.runsFinished.inc({ outcome });
+    this.#metrics?.runDuration.observe((Date.now() - execution.startedAt) / 1_000);
+    if (outcome === "lease_lost") this.#metrics?.leaseLost.inc();
     if (!this.#onRunFinished) return;
     try {
       this.#onRunFinished({
@@ -277,6 +287,7 @@ export class Worker {
         }
       }
     } catch (error) {
+      this.#metrics?.heartbeatFailures.inc();
       this.#logger.warn("heartbeat failed", { workerId: this.id, error, runs: live.length });
     } finally {
       this.#fenceStaleRuns();
@@ -303,6 +314,7 @@ export class Worker {
   async #reap(): Promise<void> {
     try {
       const reaped = await reapExpiredLeases(this.#db);
+      if (reaped.length > 0) this.#metrics?.recoveries.inc({}, reaped.length);
       if (reaped.length > 0) {
         this.#logger.info("recovered runs with expired leases", { count: reaped.length });
         this.#wake();

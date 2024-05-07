@@ -30,5 +30,6 @@ export type { CancelResult, RetryResult, RunRecord, RunStatus, ScheduleRecord, S
 export { executeRun, type ExecutorDeps, type RunOutcome } from "./executor.ts";
 export { consoleLogger, silentLogger, type LogFields, type Logger, type LogLevel } from "./logger.ts";
 export { backoffDelay, resolveRetryPolicy, type BackoffOptions, type RetryOptions, type RetryPolicy } from "./retry.ts";
+export { Counter, Histogram, MetricsRegistry, renderHealth, TenazMetrics } from "./metrics.ts";
 export { Worker, type RunFinished, type WorkerOptions } from "./worker.ts";
 export { defineWorkflow, WorkflowRegistry, type Workflow, type WorkflowDefinition } from "./workflow.ts";
