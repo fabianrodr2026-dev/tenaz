@@ -268,7 +268,21 @@ importers:
         specifier: 8.23.1
         version: 8.23.1
 
-  packages/console: {}
+  packages/console:
+    dependencies:
+      '@tenaz/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@tenaz/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
 
   packages/core:
     dependencies:
