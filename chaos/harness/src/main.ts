@@ -1,4 +1,4 @@
-// pnpm chaos --seed 123 [--workers 3] [--runs 60] [--duration 15000] [--faults kill,pause,restart-postgres]
+// pnpm chaos --seed 123 [--workers 3] [--runs 60] [--duration 15000] [--faults kill,pause,restart-postgres | none]
 //            [--database-url postgres://...] [--report-dir chaos/reports] [--keep-database]
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -26,7 +26,7 @@ const number = (value: string | undefined, name: string): number | undefined => 
   return parsed;
 };
 
-const faults = values.faults?.split(",").map((f) => f.trim()) as FaultKind[] | undefined;
+const faults = values.faults === "none" ? [] : (values.faults?.split(",").map((f) => f.trim()) as FaultKind[] | undefined);
 for (const fault of faults ?? []) {
   if (!FAULT_KINDS.includes(fault)) throw new Error(`Unknown fault "${fault}". Use ${FAULT_KINDS.join(", ")}`);
 }
@@ -55,6 +55,8 @@ await writeFile(file, `${JSON.stringify(report, null, 2)}\n`);
 
 const passed = report.check.ok && report.settled;
 console.error(`${passed ? "PASSED" : "FAILED"} seed ${seed}; report: ${file}`);
+const dead = report.health.tables.reduce((sum, t) => sum + t.dead, 0);
+console.error(`  queues left: ${report.health.depth.length}; dead rows: ${dead}; oldest transaction: ${report.health.oldestTransactionSeconds.toFixed(1)} s`);
 for (const violation of report.check.violations.slice(0, 20)) {
   console.error(`  ${violation.invariant} ${violation.runId ?? ""} ${violation.detail}`);
 }

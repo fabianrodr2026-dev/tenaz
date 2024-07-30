@@ -48,6 +48,15 @@ describe("runChaos", () => {
     expect(report.unexpectedExits).toEqual([]);
   });
 
+  it("runs a soak without faults and ends with no stuck runs", { timeout: 120_000 }, async () => {
+    const report = await runChaos({ seed: 3, workers: 2, runs: 30, durationMs: 3_000, faults: [], adminUrl: inject("tenazAdminUrl") });
+    expect(report.faults).toEqual([]);
+    expect(report.settled).toBe(true);
+    expect(report.check.violations).toEqual([]);
+    expect(report.health.depth.filter((d) => d.status !== "sleeping")).toEqual([]);
+    expect(report.health.tables.map((t) => t.table)).toContain("runs");
+  });
+
   it("survives a PostgreSQL restart on its own server", { timeout: 180_000 }, async () => {
     const report = await runChaos({
       seed: 7,

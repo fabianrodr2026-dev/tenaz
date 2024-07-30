@@ -1,9 +1,9 @@
-import { ACCOUNTS, EXPECT_CANCELLED, expectedOutput, INITIAL_BALANCE, type Delivery } from "@tenaz/chaos-workloads";
+import { ACCOUNTS, EXPECT_CANCELLED, expectedOutput, INITIAL_BALANCE, LINEAR_RETRY, type Delivery } from "@tenaz/chaos-workloads";
 import { decode, nextFireAfter, type Queryable } from "@tenaz/core";
 import { inspect, isDeepStrictEqual } from "node:util";
 
 /** The invariants from design section 4.1 that apply to the workloads checked so far. */
-export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I8" | "I9";
+export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I7" | "I8" | "I9" | "I10";
 
 export interface Violation {
   readonly invariant: Invariant;
@@ -26,6 +26,8 @@ export interface CheckStats {
   readonly transfers: number;
   /** Runs started by cron schedules (I8). */
   readonly scheduledRuns: number;
+  /** Failed attempts that were retried (I10). */
+  readonly retriedAttempts: number;
 }
 
 export interface CheckReport {
@@ -169,7 +171,7 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
     }
   }
 
-  const delivered = new Set(input.deliveries.map((d) => d.key));
+  const delivered = new Set(input.deliveries.filter((d) => !d.failed).map((d) => d.key));
   for (const step of steps) {
     if (step.status !== "completed" || !MOCK_CALL.test(step.name)) continue;
     if (workflowOf.get(step.run_id) !== "chaos.linear") continue;
@@ -201,6 +203,7 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
   const transfers = await checkTransfers(db, runs, violations);
   await checkSignals(db, steps, violations);
   const scheduledRuns = await checkSchedules(db, violations);
+  const retriedAttempts = await checkRetryDelays(db, violations);
 
   const byStatus: Record<string, number> = {};
   for (const run of runs) byStatus[run.status] = (byStatus[run.status] ?? 0) + 1;
@@ -218,6 +221,7 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
       leaseLost: events.filter((e) => e.type === "lease_lost").length,
       deliveries: input.deliveries.length,
       duplicateDeliveries: input.deliveries.filter((d) => d.duplicate).length,
+      retriedAttempts,
       transfers,
       scheduledRuns,
     },
@@ -335,6 +339,39 @@ async function checkSchedules(db: Queryable, violations: Violation[]): Promise<n
     }
   }
   return runs.length;
+}
+
+/**
+ * I10: a retry never starts before the backoff allows. With jitter, the delay after attempt n is between half and
+ * all of initial × factor^(n−1), so the next attempt (or the saved result) comes at least half of that later.
+ */
+async function checkRetryDelays(db: Queryable, violations: Violation[]): Promise<number> {
+  const rows = (
+    await db.query<{ run_id: string; seq: number; attempt: number; failed_at: Date; completed_at: Date | null }>(
+      `select a.run_id, a.seq, a.attempt, a.failed_at, s.completed_at
+       from tenaz.step_attempts a
+       join tenaz.runs r on r.id = a.run_id and r.workflow_name = 'chaos.linear'
+       left join tenaz.steps s on s.run_id = a.run_id and s.seq = a.seq and s.status = 'completed'
+       order by a.run_id, a.seq, a.attempt`,
+    )
+  ).rows;
+  const shortest = (attempt: number) => (LINEAR_RETRY.backoff.initial * LINEAR_RETRY.backoff.factor ** (attempt - 1)) / 2;
+  const toleranceMs = 2;
+  rows.forEach((row, i) => {
+    const next = rows[i + 1];
+    const sameStep = next && next.run_id === row.run_id && next.seq === row.seq;
+    const nextAt = sameStep ? next.failed_at : row.completed_at;
+    if (!nextAt) return;
+    const gap = nextAt.getTime() - row.failed_at.getTime();
+    if (gap + toleranceMs < shortest(row.attempt)) {
+      violations.push({
+        invariant: "I10",
+        runId: row.run_id,
+        detail: `step ${row.seq} retried ${gap} ms after attempt ${row.attempt} failed; the backoff allows no less than ${shortest(row.attempt)} ms`,
+      });
+    }
+  });
+  return rows.length;
 }
 
 function groupBy<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {

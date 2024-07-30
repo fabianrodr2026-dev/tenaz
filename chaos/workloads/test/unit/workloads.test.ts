@@ -61,6 +61,25 @@ describe("recording mock", () => {
     ]);
   });
 
+  it("can fail the first deliveries of a key, and applies only a successful one", async () => {
+    mock = await startRecordingMock({ failFirst: (key) => (key === "flaky" ? 2 : 0) });
+    const client = mockClient(mock.url);
+    await expect(client.apply("flaky", 5)).rejects.toThrow(/500/);
+    await expect(client.apply("flaky", 5)).rejects.toThrow(/500/);
+    expect(await client.apply("flaky", 5)).toBe(5);
+    expect(await client.apply("steady", 1)).toBe(1);
+    expect(mock.deliveries.map((d) => [d.key, d.failed])).toEqual([
+      ["flaky", true],
+      ["flaky", true],
+      ["flaky", false],
+      ["steady", false],
+    ]);
+    expect([...mock.applied]).toEqual([
+      ["flaky", 5],
+      ["steady", 1],
+    ]);
+  });
+
   it("rejects a bad request", async () => {
     mock = await startRecordingMock();
     const response = await fetch(`${mock.url}/apply`, { method: "POST", body: "{}" });
