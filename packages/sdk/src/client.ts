@@ -21,6 +21,7 @@ import pg from "pg";
 import { RunFailedError, RunNotFoundError, TenazError, WaitTimeoutError } from "./errors.ts";
 import { silentLogger, type Logger } from "./logger.ts";
 import { TenazMetrics } from "./metrics.ts";
+import { engineTimeoutConfig, type EngineTimeouts } from "./timeouts.ts";
 import { Worker, type WorkerOptions } from "./worker.ts";
 import type { Workflow } from "./workflow.ts";
 
@@ -35,6 +36,11 @@ export interface TenazOptions {
   readonly tenant?: string;
   /** Idempotency keys are unique per namespace. Defaults to "default". */
   readonly namespace?: string;
+  /**
+   * Timeouts for the sessions of a pool Tenaz creates (design 7.1). Defaults: statements 60 s, idle in a
+   * transaction 30 s, whole transactions 2 min. false leaves them off. For your own pool use engineTimeoutConfig().
+   */
+  readonly timeouts?: EngineTimeouts | false;
   readonly logger?: Logger;
 }
 
@@ -100,7 +106,11 @@ export class Tenaz {
       this.#ownsPool = false;
       this.#listenConfig = options.pool.options;
     } else if (options.connectionString) {
-      this.pool = new pg.Pool({ connectionString: options.connectionString, max: options.poolSize ?? 20 });
+      this.pool = new pg.Pool({
+        connectionString: options.connectionString,
+        max: options.poolSize ?? 20,
+        ...(options.timeouts === false ? {} : engineTimeoutConfig(options.timeouts)),
+      });
       this.#ownsPool = true;
       this.#listenConfig = { connectionString: options.connectionString };
     } else {
