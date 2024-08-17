@@ -1,12 +1,37 @@
 {
   "name": "@tenaz/cli",
   "version": "0.1.0",
+  "description": "Tenaz command line: list, inspect, retry, cancel, signal and schedules.",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "tenaz-build": {
+        "types": "./dist/index.d.ts"
+      },
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "bin": {
+      "tenaz": "./dist/main.js"
+    }
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json && node ../../scripts/fix-declarations.ts dist",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {

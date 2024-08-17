@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // The tenaz command line: pnpm tenaz <command> (see USAGE). Reads DATABASE_URL or --database-url.
 import pg from "pg";
 import { runCommand, USAGE } from "./commands.ts";
