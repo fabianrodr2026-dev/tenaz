@@ -19,12 +19,14 @@
     "tenaz": "node --env-file-if-exists=.env packages/cli/src/main.ts",
     "soak": "node chaos/harness/src/main.ts --faults none --workers 4 --runs 3000 --duration 120000",
     "build": "pnpm -r --if-present build",
-    "check:packages": "node scripts/check-packages.ts"
+    "check:packages": "node scripts/check-packages.ts",
+    "check:example": "node scripts/check-example.ts"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@tenaz/testkit": "workspace:*",
     "@types/node": "26.6.6",
+    "@types/pg": "8.23.1",
     "eslint": "10.15.0",
     "fast-check": "4.10.3",
     "globals": "17.14.0",

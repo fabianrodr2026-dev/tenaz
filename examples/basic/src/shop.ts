@@ -23,6 +23,7 @@ const PRICE_MINOR = 1_250_000; // 12,500.00 in minor units: money is whole numbe
 /** The fake payment provider: deduplicates on the idempotency key, so a retried or replayed charge is applied once. */
 async function charge(pool: pg.Pool, order: Order, idempotencyKey: string): Promise<string> {
   if (order.cardToken === "tok_declined") throw new NonRetryableError("card declined", { code: "card_declined" });
+  await new Promise((resolve) => setTimeout(resolve, 200)); // a real provider takes a moment to answer
   await pool.query("insert into shop.payments (idempotency_key, order_id, amount_minor) values ($1, $2, $3) on conflict do nothing", [
     idempotencyKey,
     order.orderId,
