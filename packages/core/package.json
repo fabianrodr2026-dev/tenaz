@@ -1,6 +1,6 @@
 {
   "name": "@tenaz/core",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Tenaz engine: the SQL for runs, leases, checkpoints, timers, signals and schedules.",
   "private": true,
   "license": "UNLICENSED",
