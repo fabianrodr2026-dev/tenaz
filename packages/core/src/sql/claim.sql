@@ -18,11 +18,11 @@ with picked as (
       started_at = coalesce(r.started_at, now())
   from picked where r.id = picked.id
   returning r.id, r.tenant_id, r.workflow_name, r.workflow_version, r.input, r.fencing_token,
-            r.cancel_requested, r.claims, r.priority, r.available_at
+            r.cancel_requested, r.claims, r.priority, r.available_at, r.trace_context
 ), logged as (
   insert into tenaz.history (tenant_id, run_id, type, fencing_token, worker_id)
   select tenant_id, id, 'run_claimed', fencing_token, $3 from claimed
 )
-select id, workflow_name, workflow_version, input, fencing_token, cancel_requested, claims
+select id, workflow_name, workflow_version, input, fencing_token, cancel_requested, claims, trace_context
 from claimed
 order by priority desc, available_at, id;

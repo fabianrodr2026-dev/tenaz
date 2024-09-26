@@ -4,10 +4,10 @@
 -- $7 priority, $8 attach (true: ctx.child, the child wakes the parent when it finishes; false: ctx.start)
 
 with parent as (
-  select tenant_id, namespace, queue from tenaz.runs where id = $1
+  select tenant_id, namespace, queue, trace_context from tenaz.runs where id = $1
 ), created as (
-  insert into tenaz.runs (tenant_id, namespace, queue, workflow_name, workflow_version, input, idempotency_key, priority, parent_run_id)
-  select tenant_id, namespace, coalesce($6::text, queue), $3, $4, $5, $2, $7, case when $8::boolean then $1::uuid end
+  insert into tenaz.runs (tenant_id, namespace, queue, workflow_name, workflow_version, input, idempotency_key, priority, parent_run_id, trace_context)
+  select tenant_id, namespace, coalesce($6::text, queue), $3, $4, $5, $2, $7, case when $8::boolean then $1::uuid end, trace_context
   from parent
   on conflict (tenant_id, namespace, idempotency_key) do nothing
   returning id, tenant_id, queue

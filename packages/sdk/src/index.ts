@@ -32,5 +32,6 @@ export { consoleLogger, silentLogger, type LogFields, type Logger, type LogLevel
 export { backoffDelay, resolveRetryPolicy, type BackoffOptions, type RetryOptions, type RetryPolicy } from "./retry.ts";
 export { Counter, Histogram, MetricsRegistry, renderHealth, TenazMetrics } from "./metrics.ts";
 export { DEFAULT_TIMEOUTS, engineTimeoutConfig, type EngineTimeouts } from "./timeouts.ts";
+export { startRunSpan, type RunSpan, type StepSpan, type TracedRun, type TracedStep, type Tracer } from "./tracing.ts";
 export { Worker, type RunFinished, type WorkerOptions } from "./worker.ts";
 export { defineWorkflow, WorkflowRegistry, type Workflow, type WorkflowDefinition } from "./workflow.ts";
