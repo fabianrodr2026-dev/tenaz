@@ -44,3 +44,4 @@ jobs:
       - run: pnpm build
       - run: pnpm check:packages
       - run: pnpm check:example
+      - run: pnpm bench --runs 300 --min-throughput 20

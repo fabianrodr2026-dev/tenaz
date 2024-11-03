@@ -2,6 +2,7 @@ packages:
   - "packages/*"
   - "chaos/*"
   - "examples/*"
+  - "bench"
 
 saveExact: true
 engineStrict: true
