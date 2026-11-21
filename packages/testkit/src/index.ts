@@ -58,6 +58,21 @@ export function useTestDatabase(options: UseTestDatabaseOptions = {}): TestDatab
   };
 }
 
+/** Runs `fn` against a fresh copy of the template database, then drops it. For tests that read a whole database. */
+export async function withDatabase<T>(fn: (database: TestDatabase) => Promise<T>): Promise<T> {
+  const adminUrl = inject("tenazAdminUrl");
+  const name = await createDatabase(adminUrl, { template: inject("tenazTemplateDatabase") });
+  const url = databaseUrl(adminUrl, name);
+  const pool = new pg.Pool({ connectionString: url, max: 8 });
+  pool.on("error", () => {});
+  try {
+    return await fn({ name, url, pool });
+  } finally {
+    await pool.end();
+    await dropDatabase(adminUrl, name);
+  }
+}
+
 /** Polls `check` until it returns a value other than undefined, or fails after `timeoutMs`. */
 export async function waitFor<T>(
   check: () => Promise<T | undefined> | T | undefined,
