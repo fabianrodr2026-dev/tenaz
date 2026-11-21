@@ -1,6 +1,20 @@
 {
   "name": "tenaz-example-basic",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
-  "type": "module"
+  "description": "An order-fulfilment app built on Tenaz: a saga with ctx.tx, retried steps, a signal and compensation.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "setup": "node src/main.ts setup",
+    "worker": "node src/main.ts worker"
+  },
+  "dependencies": {
+    "@tenaz/migrations": "workspace:*",
+    "@tenaz/sdk": "workspace:*",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
+  }
 }

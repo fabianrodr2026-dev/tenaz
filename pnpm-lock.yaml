@@ -250,7 +250,21 @@ importers:
         specifier: workspace:*
         version: link:../../packages/sdk
 
-  examples/basic: {}
+  examples/basic:
+    dependencies:
+      '@tenaz/migrations':
+        specifier: workspace:*
+        version: link:../../packages/migrations
+      '@tenaz/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
 
   packages/cli:
     dependencies:
