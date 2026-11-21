@@ -252,7 +252,21 @@ importers:
 
   examples/basic: {}
 
-  packages/cli: {}
+  packages/cli:
+    dependencies:
+      '@tenaz/core':
+        specifier: workspace:*
+        version: link:../core
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@tenaz/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
 
   packages/console: {}
 

@@ -22,7 +22,9 @@ export {
   ensureTenant,
   FINAL_STATUSES,
   getRun,
+  listRuns,
   startRun,
+  type ListRunsFilter,
   type RunRecord,
   type RunStatus,
   type StartRunParams,
@@ -72,3 +74,4 @@ export {
   type UpsertScheduleParams,
 } from "./schedules.ts";
 export { retryRun, type RetryResult } from "./retry.ts";
+export { findTenant, getHistory, type HistoryRecord } from "./history.ts";

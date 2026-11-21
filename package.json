@@ -15,7 +15,8 @@
     "test:integration": "vitest run --project integration",
     "migrate": "node --env-file-if-exists=.env packages/migrations/src/cli.ts --dir migrations",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
-    "chaos": "node chaos/harness/src/main.ts"
+    "chaos": "node chaos/harness/src/main.ts",
+    "tenaz": "node --env-file-if-exists=.env packages/cli/src/main.ts"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

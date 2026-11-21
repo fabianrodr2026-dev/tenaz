@@ -93,6 +93,29 @@ export async function getRun(db: Queryable, runId: string): Promise<RunRecord | 
   return rows[0] ? toRunRecord(rows[0]) : null;
 }
 
+export interface ListRunsFilter {
+  readonly tenantId?: string | null;
+  readonly status?: RunStatus | null;
+  readonly workflowName?: string | null;
+  readonly queue?: string | null;
+  /** Defaults to 50. */
+  readonly limit?: number;
+}
+
+/** Runs matching the filter, newest first. */
+export async function listRuns(db: Queryable, filter: ListRunsFilter = {}): Promise<RunRecord[]> {
+  const limit = filter.limit ?? 50;
+  if (!Number.isInteger(limit) || limit < 1) throw new TypeError("limit must be a positive integer");
+  const { rows } = await db.query<RunRow>(sql("list_runs"), [
+    filter.tenantId ?? null,
+    filter.status ?? null,
+    filter.workflowName ?? null,
+    filter.queue ?? null,
+    limit,
+  ]);
+  return rows.map(toRunRecord);
+}
+
 interface RunRow {
   id: string;
   tenant_id: string;
