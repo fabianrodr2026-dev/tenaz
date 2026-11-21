@@ -65,6 +65,29 @@ export class StepError extends TenazError {
   }
 }
 
+/** Throw this from a step to fail it at once, without the retries it would otherwise get (e.g. on an HTTP 422). */
+export class NonRetryableError extends TenazError {
+  override name = "NonRetryableError";
+  readonly code: string | undefined;
+
+  constructor(message: string, options: { readonly code?: string; readonly cause?: unknown } = {}) {
+    super(message, "cause" in options ? { cause: options.cause } : undefined);
+    this.code = options.code;
+  }
+}
+
+/**
+ * The run gave up its lease to wait (a long retry delay, a sleep, a signal or a child).
+ * Thrown through the workflow to unwind it; this execution ends and a later claim replays the run.
+ */
+export class RunSuspendedError extends TenazError {
+  override name = "RunSuspendedError";
+
+  constructor(runId: string, reason: string) {
+    super(`Run ${runId} is waiting (${reason}) and has given up its lease`);
+  }
+}
+
 /** A run that was waited on ended as failed or cancelled. */
 export class RunFailedError extends TenazError {
   override name = "RunFailedError";

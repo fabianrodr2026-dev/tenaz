@@ -62,6 +62,32 @@ export async function finishRun(db: Queryable, params: FinishParams): Promise<bo
   return rows.length > 0;
 }
 
+export type SuspendParams = LeaseRef & {
+  readonly workerId?: string | null;
+  readonly status: "sleeping" | "waiting";
+  /** Why, for the history log: "retry", "sleep", "signal", "child". */
+  readonly reason: string;
+} & ({ readonly delayMs: number } | { readonly wakeAt: Date | null });
+
+/**
+ * Releases the lease while the run waits. It becomes claimable again at the wake time, or when a waker
+ * sets it to pending. Returns the wake time, or null when the caller no longer holds the lease.
+ */
+export async function suspendRun(db: Queryable, params: SuspendParams): Promise<{ availableAt: Date | null } | null> {
+  const wakeAt = "wakeAt" in params ? params.wakeAt : null;
+  const delayMs = "delayMs" in params ? params.delayMs : null;
+  const { rows } = await db.query<{ id: string; available_at: Date | null }>(sql("suspend_run"), [
+    params.runId,
+    params.fencingToken,
+    params.status,
+    wakeAt,
+    delayMs,
+    params.workerId ?? null,
+    params.reason,
+  ]);
+  return rows[0] ? { availableAt: rows[0].available_at } : null;
+}
+
 /** Gives a run back as pending without counting a recovery. False means the lease was already gone. */
 export async function releaseRun(db: Queryable, params: LeaseRef & { readonly workerId?: string | null }): Promise<boolean> {
   const { rows } = await db.query(sql("release_run"), [params.runId, params.fencingToken, params.workerId ?? null]);

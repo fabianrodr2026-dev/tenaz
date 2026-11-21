@@ -25,6 +25,8 @@ export interface WorkerOptions {
   readonly reaperMs?: number;
   /** On stop, how long in-flight runs may take to finish before they are given back. Defaults to 10 s. */
   readonly shutdownGraceMs?: number;
+  /** Retry delays longer than this release the lease and sleep in the database. Defaults to 5 s. */
+  readonly longRetryDelayMs?: number;
   readonly logger?: Logger;
   readonly onRunFinished?: (event: RunFinished) => void;
   readonly workerId?: string;
@@ -66,6 +68,7 @@ export class Worker {
   readonly #pollMs: number;
   readonly #reaperMs: number;
   readonly #graceMs: number;
+  readonly #longRetryDelayMs: number | undefined;
   readonly #logger: Logger;
   readonly #onRunFinished: ((event: RunFinished) => void) | undefined;
 
@@ -98,6 +101,7 @@ export class Worker {
     this.#pollMs = options.pollMs ?? 1_000;
     this.#reaperMs = options.reaperMs ?? 5_000;
     this.#graceMs = options.shutdownGraceMs ?? 10_000;
+    this.#longRetryDelayMs = options.longRetryDelayMs;
     this.queue = options.queue ?? "default";
     this.id = options.workerId ?? randomUUID();
     this.#db = options.db;
@@ -193,7 +197,13 @@ export class Worker {
     this.#executions.set(run.id, execution);
     execution.done = executeRun(
       run,
-      { db: this.#db, workerId: this.id, registry: this.#registry, logger: this.#logger },
+      {
+        db: this.#db,
+        workerId: this.id,
+        registry: this.#registry,
+        logger: this.#logger,
+        ...(this.#longRetryDelayMs === undefined ? {} : { longRetryDelayMs: this.#longRetryDelayMs }),
+      },
       execution.controller.signal,
     )
       .catch((error: unknown): RunOutcome => {

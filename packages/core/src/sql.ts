@@ -9,12 +9,14 @@ export type SqlName =
   | "finish_run"
   | "get_run"
   | "heartbeat"
+  | "load_attempts"
   | "load_steps"
   | "reaper"
   | "record_attempt"
   | "record_history"
   | "release_run"
-  | "start_run";
+  | "start_run"
+  | "suspend_run";
 
 const cache = new Map<SqlName, string>();
 
