@@ -1,6 +1,7 @@
 import { checkInvariants, type CheckReport } from "@tenaz/chaos-checker";
 import {
   ACCOUNTS,
+  cancellableWorkflow,
   CHAOS_SCHEMA_SQL,
   createWorkloads,
   randomFrom,
@@ -8,6 +9,7 @@ import {
   sleepyWorkflow,
   startRecordingMock,
   transferWorkflow,
+  type CancellableInput,
   type LinearInput,
   type SignalInput,
   type SleepyInput,
@@ -125,14 +127,26 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
       leaseMs: settings.leaseMs,
       kinds: settings.faults,
     });
-    // 35% linear runs (ctx.step against the mock), 25% bank transfers (ctx.tx), 15% sleeps, 15% signals,
-    // 10% parents that run a linear run as their child.
+    // 30% linear runs (ctx.step against the mock), 25% bank transfers (ctx.tx), 15% sleeps, 15% signals,
+    // 10% parents that run a linear run as their child, 5% runs the harness cancels.
     const signals: Promise<unknown>[] = [];
     const runPlan = Array.from({ length: settings.runs }, (_, i) => {
       const atMs = Math.round(random.next() * settings.durationMs * 0.7);
       const idempotencyKey = `chaos:${settings.seed}:${i}`;
       const kind = random.next();
-      if (kind < 0.15) {
+      if (kind < 0.05) {
+        const input: CancellableInput = { id: i };
+        const delayMs = random.int(0, 3_000);
+        return {
+          atMs,
+          start: async () => {
+            const handle = await tenaz.start(cancellableWorkflow, input, { queue: QUEUE, idempotencyKey });
+            signals.push(sleep(delayMs).then(() => retry(() => tenaz.cancel(handle.id, { reason: "chaos" }))));
+            return handle;
+          },
+        };
+      }
+      if (kind < 0.2) {
         const input: SignalInput = { value: random.int(1, 1_000) };
         const delayMs = random.int(0, 2_000);
         const sendTwice = random.next() < 0.3;
@@ -147,15 +161,15 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
           },
         };
       }
-      if (kind < 0.25) {
+      if (kind < 0.3) {
         const input: LinearInput = { steps: random.int(2, 5), seed: random.int(1, 1_000_000) };
         return { atMs, start: () => tenaz.start(parent, input, { queue: QUEUE, idempotencyKey }) };
       }
-      if (kind < 0.4) {
+      if (kind < 0.45) {
         const input: SleepyInput = { value: random.int(1, 1_000), napMs: random.int(100, 1_500) };
         return { atMs, start: () => tenaz.start(sleepyWorkflow, input, { queue: QUEUE, idempotencyKey }) };
       }
-      if (kind < 0.65) {
+      if (kind < 0.7) {
         const from = random.int(1, ACCOUNTS);
         const to = 1 + ((from + random.int(0, ACCOUNTS - 2)) % ACCOUNTS);
         const input: TransferInput = { from, to, amount: random.int(1, 50) };

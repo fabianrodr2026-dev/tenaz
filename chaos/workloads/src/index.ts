@@ -1,10 +1,12 @@
 import type { Workflow } from "@tenaz/sdk";
+import { cancellableWorkflow, EXPECT_CANCELLED } from "./cancellable.ts";
 import { createLinearWorkflow, expectedLinear, type LinearInput } from "./linear.ts";
 import { createParentWorkflow, expectedParent } from "./parent.ts";
 import { expectedSignal, signalWorkflow, type SignalInput } from "./signalled.ts";
 import { expectedSleepy, sleepyWorkflow, type SleepyInput } from "./sleepy.ts";
 import { expectedTransfer, transferWorkflow, type TransferInput } from "./transfer.ts";
 
+export { cancellableWorkflow, EXPECT_CANCELLED, type CancellableInput } from "./cancellable.ts";
 export { createLinearWorkflow, expectedLinear, type LinearInput, type LinearOutput } from "./linear.ts";
 export { createParentWorkflow, expectedParent, type ParentOutput } from "./parent.ts";
 export { mockClient, startRecordingMock, type Delivery, type RecordingMock, type RecordingMockOptions } from "./mock.ts";
@@ -28,7 +30,7 @@ export interface Workloads {
 /** Every chaos workflow, wired to the recording mock at `mockUrl`. The transfer workload needs CHAOS_SCHEMA_SQL. */
 export function createWorkloads(options: { readonly mockUrl: string }): Workloads {
   const linear = createLinearWorkflow(options.mockUrl);
-  return { workflows: [linear, transferWorkflow, sleepyWorkflow, signalWorkflow, createParentWorkflow(linear)] };
+  return { workflows: [linear, transferWorkflow, sleepyWorkflow, signalWorkflow, createParentWorkflow(linear), cancellableWorkflow] };
 }
 
 /** The output an undisturbed execution produces, or undefined for workflows without a reference. */
@@ -44,6 +46,8 @@ export function expectedOutput(workflowName: string, input: unknown): unknown {
       return expectedSignal(input as SignalInput);
     case "chaos.parent":
       return expectedParent(input as LinearInput);
+    case "chaos.cancellable":
+      return EXPECT_CANCELLED;
     default:
       return undefined;
   }

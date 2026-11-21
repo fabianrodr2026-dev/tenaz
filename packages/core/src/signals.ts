@@ -113,10 +113,11 @@ export async function suspendWaiting(
     readonly childKeys?: readonly string[];
     readonly reason: string;
   },
-): Promise<"suspended" | "retry" | "lease_lost"> {
+): Promise<"suspended" | "retry" | "cancel_requested" | "lease_lost"> {
   return inTransaction(pool, async (client) => {
-    const guard = await client.query(sql("lock_run_guarded"), [params.runId, params.fencingToken]);
-    if (guard.rowCount === 0) return "lease_lost";
+    const guard = await client.query<{ cancel_requested: boolean }>(sql("lock_run_guarded"), [params.runId, params.fencingToken]);
+    if (!guard.rows[0]) return "lease_lost";
+    if (guard.rows[0].cancel_requested) return "cancel_requested";
     if (params.signalNames.length > 0) {
       const waiting = await client.query(sql("any_unconsumed_signal"), [params.runId, params.signalNames]);
       if ((waiting.rowCount ?? 0) > 0) return "retry";

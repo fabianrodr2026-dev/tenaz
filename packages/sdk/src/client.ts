@@ -1,4 +1,4 @@
-import { ensureTenant, getRun, sendSignal, startRun, type RunRecord, type SentSignal } from "@tenaz/core";
+import { ensureTenant, getRun, requestCancel, sendSignal, startRun, type CancelResult, type RunRecord, type SentSignal } from "@tenaz/core";
 import pg from "pg";
 import { RunFailedError, RunNotFoundError, TenazError, WaitTimeoutError } from "./errors.ts";
 import { silentLogger, type Logger } from "./logger.ts";
@@ -112,6 +112,17 @@ export class Tenaz {
     const sent = await sendSignal(this.pool, { runId, name, payload, dedupKey: options.dedupKey ?? null });
     if (!sent) throw new RunNotFoundError(runId);
     return sent;
+  }
+
+  /**
+   * Asks a run, and the children it waits for, to cancel (design 3.8). A worker throws CancelledError into the
+   * workflow at its next step boundary; the run ends as cancelled. Does nothing for a finished run.
+   */
+  async cancel(runId: string, options: { readonly reason?: string } = {}): Promise<CancelResult> {
+    this.#assertOpen();
+    const result = await requestCancel(this.pool, { runId, reason: options.reason ?? null });
+    if (!result) throw new RunNotFoundError(runId);
+    return result;
   }
 
   /** Waits for a run to finish and returns its output. */

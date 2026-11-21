@@ -5,6 +5,8 @@ import {
   completeWait,
   consumeSignal,
   decode,
+  failWait,
+  isCancelRequested,
   parseDuration,
   recordAttempt,
   runTransactionalStep,
@@ -25,6 +27,7 @@ import {
   type WaitKind,
 } from "@tenaz/core";
 import {
+  CancelledError,
   ChildFailedError,
   EngineUnavailableError,
   LeaseLostError,
@@ -133,7 +136,14 @@ export interface RunContextOptions {
   readonly longRetryDelayMs?: number;
   /** Aborted by the worker: its reason says whether the lease was lost or the worker is stopping. */
   readonly signal?: AbortSignal | undefined;
+  /** The run was already asked to cancel when it was claimed. */
+  readonly cancelRequested?: boolean;
+  /** Aborted by the worker when a heartbeat shows the run was asked to cancel. */
+  readonly cancelSignal?: AbortSignal | undefined;
 }
+
+/** The step saved where a cancellation was delivered, so a replay delivers it at the same point. */
+export const CANCEL_MARKER = "$cancel";
 
 /** The replay engine for one execution of a run (design 3.6). */
 export class RunContext implements WorkflowContext {
@@ -159,6 +169,8 @@ export class RunContext implements WorkflowContext {
   #closed = false;
   /** Database clock minus local clock, to set local timers for database wake times. */
   #clockOffsetMs = 0;
+  #cancelRequested = false;
+  #cancelDelivered = false;
 
   constructor(options: RunContextOptions) {
     this.runId = options.runId;
@@ -171,6 +183,13 @@ export class RunContext implements WorkflowContext {
     this.#attempts = options.attempts ?? new Map();
     this.#longRetryDelayMs = options.longRetryDelayMs ?? 5_000;
     this.signal = options.signal ? AbortSignal.any([options.signal, this.#internal.signal]) : this.#internal.signal;
+    this.#cancelRequested = options.cancelRequested ?? false;
+    options.cancelSignal?.addEventListener("abort", () => void this.#onCancelRequested(), { once: true });
+  }
+
+  /** True once a CancelledError was thrown into the workflow: the run ends cancelled whatever it returns. */
+  get cancelDelivered(): boolean {
+    return this.#cancelDelivered;
   }
 
   /** Set once something makes the rest of this execution meaningless. */
@@ -186,6 +205,7 @@ export class RunContext implements WorkflowContext {
     if (saved?.status === "failed") {
       throw new StepError(name, seq, saved.error ?? { name: "Error", message: "The step failed" });
     }
+    await this.#boundary(seq, undefined);
 
     return this.#execute<Awaited<T>>(seq, name, "step", options, async (attempt) => {
       let output: Awaited<T>;
@@ -221,6 +241,7 @@ export class RunContext implements WorkflowContext {
     }
     const db = this.#db;
     if (!canConnect(db)) throw new TypeError("ctx.tx needs a pg pool that can hand out a connection");
+    await this.#boundary(seq, undefined);
 
     return this.#execute<Awaited<T>>(seq, name, "tx", options, async (attempt) => {
       const info = { idempotencyKey: `${this.runId}:${seq}`, attempt, signal: this.signal };
@@ -271,7 +292,10 @@ export class RunContext implements WorkflowContext {
       const permanent = result.error instanceof NonRetryableError || result.error instanceof SerializationError;
       if (permanent || attempt >= policy.maxAttempts) return this.#saveFailure(seq, name, kind, failure);
       const delay = backoffDelay(policy, attempt);
-      if (delay > this.#longRetryDelayMs) await this.#suspend({ status: "sleeping", delayMs: delay, reason: "retry" });
+      if (delay > this.#longRetryDelayMs) {
+        const suspended = await this.#suspend({ status: "sleeping", delayMs: delay, reason: "retry" });
+        if (suspended === "cancel_requested") await this.#boundary(seq, undefined);
+      }
       await sleep(delay, this.signal);
     }
   }
@@ -291,7 +315,9 @@ export class RunContext implements WorkflowContext {
     const seq = this.#nextSeq++;
     const saved = this.#replayed(seq, name, "sleep");
     if (saved?.status === "completed") return;
+    if (saved?.status === "failed") this.#replayCancelled();
     this.#throwIfStopped();
+    await this.#boundary(seq, saved);
 
     const pending = await this.#tracked(async () => {
       let wakeAt: Date | null;
@@ -392,6 +418,10 @@ export class RunContext implements WorkflowContext {
 
   async #suspendIfBlocked(): Promise<void> {
     if (this.#problem || this.#closed || this.#suspending || this.#active > 0 || this.#waiting.size === 0) return;
+    if (this.#cancelRequested && !this.#cancelDelivered) {
+      await this.#cancelBlockedWaits();
+      return;
+    }
     this.#suspending = true;
     const waits = [...this.#waiting];
     for (const wait of waits) clearTimeout(wait.timer);
@@ -405,7 +435,12 @@ export class RunContext implements WorkflowContext {
     let failure: Error;
     try {
       if (signalNames.length === 0 && childKeys.length === 0) {
-        await this.#suspend({ status, wakeAt, reason });
+        if ((await this.#suspend({ status, wakeAt, reason })) === "cancel_requested") {
+          this.#suspending = false;
+          this.#cancelRequested = true;
+          await this.#cancelBlockedWaits();
+          return;
+        }
       } else {
         const db = this.#db;
         if (!canConnect(db)) throw new TypeError("Waiting for signals or children needs a pg pool that can hand out a connection");
@@ -413,6 +448,12 @@ export class RunContext implements WorkflowContext {
           suspendWaiting(db, { ...this.#lease(), status, wakeAt, signalNames, childKeys, reason }),
         );
         if (outcome === "lease_lost") this.#leaseLost("suspend rejected");
+        if (outcome === "cancel_requested") {
+          this.#suspending = false;
+          this.#cancelRequested = true;
+          await this.#cancelBlockedWaits();
+          return;
+        }
         if (outcome === "retry") {
           // A signal arrived or a child finished before the run could suspend: deliver it and look again.
           this.#suspending = false;
@@ -449,8 +490,10 @@ export class RunContext implements WorkflowContext {
     const seq = this.#nextSeq++;
     const saved = this.#replayed(seq, name, "wait");
     if (saved?.status === "completed") return decode(saved.encodedOutput) as T | null;
+    if (saved?.status === "failed") this.#replayCancelled();
     if (!canConnect(this.#db)) throw new TypeError("ctx.waitForEvent needs a pg pool that can hand out a connection");
     this.#throwIfStopped();
+    await this.#boundary(seq, saved);
 
     const pending = await this.#tracked(async () => {
       let wakeAt = saved?.wakeAt ?? null;
@@ -473,11 +516,13 @@ export class RunContext implements WorkflowContext {
     const saved = this.#replayed(seq, name, "child");
     if (saved?.status === "completed") return decode(saved.encodedOutput) as O;
     if (saved?.status === "failed") {
+      if (saved.error?.name === "CancelledError") this.#replayCancelled();
       throw new ChildFailedError(name, seq, saved.error ?? { name: "Error", message: "The child failed" });
     }
     const db = this.#db;
     if (!canConnect(db)) throw new TypeError("ctx.child needs a pg pool that can hand out a connection");
     this.#throwIfStopped();
+    await this.#boundary(seq, saved);
 
     const childKey = `${this.runId}:${seq}`;
     const outcome = await this.#tracked(async () => {
@@ -512,6 +557,7 @@ export class RunContext implements WorkflowContext {
     const db = this.#db;
     if (!canConnect(db)) throw new TypeError("ctx.start needs a pg pool that can hand out a connection");
     this.#throwIfStopped();
+    await this.#boundary(seq, undefined);
     return this.#tracked(async () => {
       const started = await this.#engine(() =>
         startChild(db, {
@@ -585,17 +631,78 @@ export class RunContext implements WorkflowContext {
   }
 
   /** Releases the lease until the wake time and unwinds the workflow. A later claim replays the run. */
-  async #suspend(timing: Pick<SuspendParams, "status" | "reason"> & ({ delayMs: number } | { wakeAt: Date | null })): Promise<never> {
+  /**
+   * Releases the lease until the wake time and unwinds the workflow; a later claim replays the run.
+   * Returns "cancel_requested" instead when the run was asked to cancel: the caller delivers that.
+   */
+  async #suspend(timing: Pick<SuspendParams, "status" | "reason"> & ({ delayMs: number } | { wakeAt: Date | null })): Promise<"cancel_requested"> {
     const suspended = await this.#engine(() => suspendRun(this.#db, { ...this.#lease(), ...timing }));
-    if (!suspended) this.#leaseLost("suspend rejected");
+    if (!suspended) {
+      const cancel = await this.#engine(() => isCancelRequested(this.#db, this.#lease()));
+      if (cancel) return "cancel_requested";
+      this.#leaseLost("suspend rejected");
+    }
     const error = new RunSuspendedError(this.runId, timing.reason);
     this.#setProblem({ kind: "suspended", error });
     throw error;
   }
 
+  /** A new step boundary: a pending cancellation is delivered here, saved so a replay delivers it here too. */
+  async #boundary(seq: number, pendingWait: StepRecord | undefined): Promise<void> {
+    if (!this.#cancelRequested || this.#cancelDelivered) return;
+    this.#cancelDelivered = true;
+    const error = new CancelledError();
+    const failure = serializeError(error);
+    const saved = await this.#tracked(() =>
+      this.#engine(async () =>
+        pendingWait
+          ? failWait(this.#db, { ...this.#lease(), seq, error: failure })
+          : (await checkpoint(this.#db, { ...this.#lease(), seq, name: CANCEL_MARKER, kind: "step", status: "failed", error: failure })) !== null,
+      ),
+    );
+    if (!saved) this.#leaseLost("cancellation rejected");
+    throw error;
+  }
+
+  /** Replay reached the point where the cancellation was delivered before. */
+  #replayCancelled(): never {
+    this.#cancelDelivered = true;
+    throw new CancelledError();
+  }
+
+  async #onCancelRequested(): Promise<void> {
+    if (this.#cancelRequested) return;
+    this.#cancelRequested = true;
+    if (!this.#suspending) await this.#cancelBlockedWaits();
+  }
+
+  /** Delivers the cancellation to every blocked wait: each wait step is saved as cancelled. */
+  async #cancelBlockedWaits(): Promise<void> {
+    if (this.#cancelDelivered || this.#waiting.size === 0 || this.#problem || this.#closed) return;
+    this.#cancelDelivered = true;
+    const waits = [...this.#waiting];
+    this.#waiting.clear();
+    const error = new CancelledError();
+    const failure = serializeError(error);
+    await this.#tracked(async () => {
+      for (const wait of waits) {
+        clearTimeout(wait.timer);
+        try {
+          const saved = await this.#engine(() => failWait(this.#db, { ...this.#lease(), seq: wait.seq, error: failure }));
+          if (!saved) this.#leaseLost("cancellation rejected");
+          wait.reject(error);
+        } catch (failed) {
+          wait.reject(failed instanceof Error ? failed : new Error(String(failed)));
+        }
+      }
+    });
+  }
+
+
   #replayed(seq: number, name: string, kind: StepKind): StepRecord | undefined {
     this.#throwIfProblem();
     const saved = this.#saved.get(seq);
+    if (saved?.name === CANCEL_MARKER) this.#replayCancelled();
     if (saved && (saved.name !== name || saved.kind !== kind)) this.#nonDeterminism(seq, saved, { name, kind });
     return saved;
   }

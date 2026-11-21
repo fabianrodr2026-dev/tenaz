@@ -6,8 +6,9 @@ export {
   type TenazOptions,
   type WaitOptions,
 } from "./client.ts";
-export { RunContext, type ChildOptions, type StepInfo, type StepOptions, type WaitForEventOptions, type WorkflowContext } from "./context.ts";
+export { CANCEL_MARKER, RunContext, type ChildOptions, type StepInfo, type StepOptions, type WaitForEventOptions, type WorkflowContext } from "./context.ts";
 export {
+  CancelledError,
   ChildFailedError,
   EngineUnavailableError,
   LeaseLostError,
@@ -23,7 +24,7 @@ export {
   WorkerStoppingError,
   type SerializedError,
 } from "./errors.ts";
-export type { RunRecord, RunStatus, SentSignal, TxClient } from "@tenaz/core";
+export type { CancelResult, RunRecord, RunStatus, SentSignal, TxClient } from "@tenaz/core";
 export { executeRun, type ExecutorDeps, type RunOutcome } from "./executor.ts";
 export { consoleLogger, silentLogger, type LogFields, type Logger, type LogLevel } from "./logger.ts";
 export { backoffDelay, resolveRetryPolicy, type BackoffOptions, type RetryOptions, type RetryPolicy } from "./retry.ts";
