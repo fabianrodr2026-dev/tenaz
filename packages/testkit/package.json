@@ -5,7 +5,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./global-setup": "./src/global-setup.ts"
+    "./global-setup": "./src/global-setup.ts",
+    "./server": "./src/server.ts",
+    "./databases": "./src/databases.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"

@@ -54,6 +54,21 @@ describe("checkInvariants", () => {
     });
   });
 
+  it("I1: flags a run that was accepted but is missing from the database", async () => {
+    await scenario(async (database, mock) => {
+      const ids = await cleanHistory(database, mock, 2);
+      await database.pool.query("delete from tenaz.history where run_id = $1", [ids[0]]);
+      await database.pool.query("delete from tenaz.runs where id = $1", [ids[0]]);
+      const report = await checkInvariants({ db: database.pool, deliveries: [], applied: new Map(), acceptedRunIds: ids });
+      expect(report.violations).toContainEqual({
+        invariant: "I1",
+        runId: ids[0],
+        detail: "the run was accepted but is missing from the database",
+      });
+      expect(report.stats.accepted).toBe(2);
+    });
+  });
+
   it("I2: flags a checkpoint that was written twice", async () => {
     await scenario(async (database, mock) => {
       const [id] = await cleanHistory(database, mock, 1);

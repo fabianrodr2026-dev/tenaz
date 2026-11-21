@@ -1,0 +1,232 @@
+import { checkInvariants, type CheckReport } from "@tenaz/chaos-checker";
+import { createWorkloads, randomFrom, startRecordingMock, type LinearInput } from "@tenaz/chaos-workloads";
+import { migrate } from "@tenaz/migrations";
+import { Tenaz, type Workflow } from "@tenaz/sdk";
+import { createDatabase, databaseUrl, dropDatabase, repoMigrationsDir, uniqueDatabaseName } from "@tenaz/testkit/databases";
+import { startTestServer, type TestServer } from "@tenaz/testkit/server";
+import pg from "pg";
+import { FAULT_KINDS, planFaults, type FaultKind, type PlannedFault } from "./faults.ts";
+import { sleep, WorkerProcess, type WorkerExit } from "./workers.ts";
+
+export interface ChaosOptions {
+  readonly seed: number;
+  readonly workers?: number;
+  readonly runs?: number;
+  /** How long runs are started and faults injected. */
+  readonly durationMs?: number;
+  readonly faults?: readonly FaultKind[];
+  readonly leaseMs?: number;
+  readonly heartbeatMs?: number;
+  /** After the faults stop, how long every run gets to reach a final state. */
+  readonly settleTimeoutMs?: number;
+  /** Use this server instead of starting one. PostgreSQL restarts are then skipped. */
+  readonly adminUrl?: string;
+  readonly keepDatabase?: boolean;
+  readonly log?: (message: string) => void;
+}
+
+export interface FaultRecord extends PlannedFault {
+  readonly startedAtMs: number;
+  readonly skipped?: string;
+}
+
+export interface ChaosReport {
+  readonly seed: number;
+  readonly options: Required<Omit<ChaosOptions, "adminUrl" | "log" | "keepDatabase">> & { readonly ownServer: boolean };
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly faults: FaultRecord[];
+  readonly settled: boolean;
+  readonly check: CheckReport;
+  readonly unexpectedExits: { readonly worker: string; readonly exit: WorkerExit }[];
+  /** History of the runs that broke an invariant, and the workers' last log lines. Only when something failed. */
+  readonly evidence?: { readonly history: unknown[]; readonly workerLogs: Record<string, readonly string[]> };
+}
+
+const QUEUE = "chaos";
+
+/**
+ * One chaos run (design 4.2): start workers and workloads, inject faults drawn from the seed,
+ * stop the faults, wait for every run to settle, then check the invariants.
+ */
+export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
+  const settings = {
+    seed: options.seed,
+    workers: options.workers ?? 3,
+    runs: options.runs ?? 60,
+    durationMs: options.durationMs ?? 15_000,
+    faults: options.faults ?? FAULT_KINDS,
+    leaseMs: options.leaseMs ?? 1_000,
+    heartbeatMs: options.heartbeatMs ?? 300,
+    settleTimeoutMs: options.settleTimeoutMs ?? 60_000,
+    ownServer: options.adminUrl === undefined,
+  };
+  const log = options.log ?? (() => {});
+  const random = randomFrom(settings.seed);
+  const startedAt = new Date();
+
+  const server: TestServer = options.adminUrl
+    ? { adminUrl: options.adminUrl, stop: () => Promise.resolve() }
+    : await startTestServer({ embedded: true, durable: true });
+  const dbName = uniqueDatabaseName(`chaos_${settings.seed}`);
+  // 40-200 ms per call keeps runs in flight for about a second, so faults land mid-run.
+  const mock = await startRecordingMock({ delayMs: (key) => 40 + (hash(key) % 160) });
+  let pool: pg.Pool | undefined;
+  const workers: WorkerProcess[] = [];
+
+  try {
+    await createDatabase(server.adminUrl, { name: dbName });
+    const url = databaseUrl(server.adminUrl, dbName);
+    const migrator = new pg.Client({ connectionString: url });
+    await migrator.connect();
+    try {
+      await migrate(migrator, { dir: repoMigrationsDir });
+    } finally {
+      await migrator.end();
+    }
+    log(`database ${dbName} ready; mock at ${mock.url}`);
+
+    pool = new pg.Pool({ connectionString: url, max: 6 });
+    pool.on("error", () => {});
+    const tenaz = new Tenaz({ pool, tenant: "chaos" });
+    const linear = createWorkloads({ mockUrl: mock.url }).workflows[0] as Workflow<LinearInput, unknown>;
+
+    for (let i = 0; i < settings.workers; i++) {
+      const worker = new WorkerProcess(`worker-${i}`, {
+        DATABASE_URL: url,
+        MOCK_URL: mock.url,
+        QUEUE,
+        LEASE_MS: String(settings.leaseMs),
+        HEARTBEAT_MS: String(settings.heartbeatMs),
+      });
+      worker.start();
+      workers.push(worker);
+    }
+
+    const plan = planFaults(settings.seed, {
+      durationMs: settings.durationMs,
+      workers: settings.workers,
+      leaseMs: settings.leaseMs,
+      kinds: settings.faults,
+    });
+    const runPlan = Array.from({ length: settings.runs }, (_, i) => ({
+      atMs: Math.round(random.next() * settings.durationMs * 0.7),
+      key: `chaos:${settings.seed}:${i}`,
+      input: { steps: random.int(2, 6), seed: random.int(1, 1_000_000) } satisfies LinearInput,
+    })).sort((a, b) => a.atMs - b.atMs);
+
+    const t0 = Date.now();
+    const at = async (ms: number) => {
+      const wait = t0 + ms - Date.now();
+      if (wait > 0) await sleep(wait);
+    };
+
+    const accepted: string[] = [];
+    const starting = (async () => {
+      for (const run of runPlan) {
+        await at(run.atMs);
+        const handle = await retry(() => tenaz.start(linear, run.input, { queue: QUEUE, idempotencyKey: run.key }));
+        accepted.push(handle.id);
+      }
+    })();
+
+    const records: FaultRecord[] = [];
+    const recoveries: Promise<unknown>[] = [];
+    const injecting = (async () => {
+      for (const fault of plan) {
+        await at(fault.atMs);
+        const startedAtMs = Date.now() - t0;
+        const worker = workers[fault.worker]!;
+        let skipped: string | undefined;
+        if (fault.kind === "kill") {
+          if (worker.alive) {
+            await worker.kill();
+            recoveries.push(sleep(fault.durationMs).then(() => worker.start()));
+          } else skipped = "worker already down";
+        } else if (fault.kind === "pause") {
+          if (worker.alive) recoveries.push(worker.pause(fault.durationMs));
+          else skipped = "worker down";
+        } else if (server.restart) {
+          await server.restart();
+        } else {
+          skipped = "the harness does not own the server";
+        }
+        log(`${startedAtMs} ms: ${fault.kind}${fault.kind === "restart-postgres" ? "" : ` ${worker.name}`}${skipped ? ` (skipped: ${skipped})` : ""}`);
+        records.push({ ...fault, startedAtMs, ...(skipped ? { skipped } : {}) });
+      }
+    })();
+
+    await Promise.all([starting, injecting]);
+    await at(settings.durationMs);
+    await Promise.all(recoveries);
+    for (const worker of workers) if (!worker.alive) worker.start();
+    log("faults stopped; waiting for runs to settle");
+
+    const settleDeadline = Date.now() + settings.settleTimeoutMs;
+    let settled = false;
+    while (Date.now() < settleDeadline) {
+      const open = await retry(() =>
+        pool!.query<{ n: number }>("select count(*)::int as n from tenaz.runs where status not in ('succeeded','failed','cancelled')"),
+      );
+      if (open.rows[0]?.n === 0) {
+        settled = true;
+        break;
+      }
+      await sleep(250);
+    }
+
+    await Promise.all(workers.map((w) => w.stop()));
+    const check = await checkInvariants({
+      db: pool,
+      deliveries: mock.deliveries,
+      applied: mock.applied,
+      acceptedRunIds: accepted,
+    });
+    log(`check: ${check.ok ? "ok" : `${check.violations.length} violations`}; ${JSON.stringify(check.stats)}`);
+
+    const unexpectedExits = workers.flatMap((w) => w.exits.filter((e) => !e.expected).map((exit) => ({ worker: w.name, exit })));
+    const failed = !check.ok || !settled;
+    let evidence: ChaosReport["evidence"];
+    if (failed) {
+      const runIds = [...new Set(check.violations.map((v) => v.runId).filter((id): id is string => id !== undefined))].slice(0, 10);
+      const history = await pool.query("select * from tenaz.history where run_id = any($1::uuid[]) order by run_id, id", [runIds]);
+      evidence = { history: history.rows, workerLogs: Object.fromEntries(workers.map((w) => [w.name, w.logs])) };
+    }
+
+    return {
+      seed: settings.seed,
+      options: settings,
+      startedAt: startedAt.toISOString(),
+      finishedAt: new Date().toISOString(),
+      faults: records,
+      settled,
+      check,
+      unexpectedExits,
+      ...(evidence ? { evidence } : {}),
+    };
+  } finally {
+    await Promise.all(workers.map((w) => w.kill()));
+    await pool?.end().catch(() => {});
+    await mock.close();
+    if (!options.keepDatabase) await dropDatabase(server.adminUrl, dbName).catch(() => {});
+    await server.stop();
+  }
+}
+
+/** Retries through a database restart. */
+async function retry<T>(operation: () => Promise<T>, attempts = 60): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= attempts) throw error;
+      await sleep(250);
+    }
+  }
+}
+
+function hash(text: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return h >>> 0;
+}

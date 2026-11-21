@@ -12,6 +12,8 @@ export interface Violation {
 }
 
 export interface CheckStats {
+  /** Runs the harness saw start() accept. */
+  readonly accepted: number;
   readonly runs: number;
   readonly byStatus: Record<string, number>;
   readonly checkpoints: number;
@@ -34,6 +36,8 @@ export interface CheckInput {
   readonly deliveries: readonly Delivery[];
   /** The value the mock applied for each idempotency key. */
   readonly applied: ReadonlyMap<string, number>;
+  /** Every run id that start() returned. Each must still exist (I1: no lost runs). */
+  readonly acceptedRunIds?: readonly string[];
 }
 
 const FINAL = new Set(["succeeded", "failed", "cancelled"]);
@@ -79,6 +83,12 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
 
   const violations: Violation[] = [];
   const workflowOf = new Map(runs.map((r) => [r.id, r.workflow_name]));
+
+  for (const runId of new Set(input.acceptedRunIds ?? [])) {
+    if (!workflowOf.has(runId)) {
+      violations.push({ invariant: "I1", runId, detail: "the run was accepted but is missing from the database" });
+    }
+  }
 
   for (const run of runs) {
     if (!FINAL.has(run.status)) {
@@ -157,6 +167,7 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
     ok: violations.length === 0,
     violations,
     stats: {
+      accepted: new Set(input.acceptedRunIds ?? []).size,
       runs: runs.length,
       byStatus,
       checkpoints: steps.length,
