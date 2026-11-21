@@ -43,3 +43,4 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm check:packages
+      - run: pnpm check:example
