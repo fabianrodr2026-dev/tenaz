@@ -12,3 +12,13 @@ export {
   type StartRunParams,
   type StartRunResult,
 } from "./runs.ts";
+export {
+  checkpoint,
+  loadSteps,
+  recordAttempt,
+  type CheckpointParams,
+  type StepKind,
+  type StepRecord,
+  type StepStatus,
+  type WrittenCheckpoint,
+} from "./steps.ts";

@@ -1,7 +1,15 @@
 import { readFileSync } from "node:fs";
 
 /** Every statement the engine runs. Each name is a file in ./sql/. */
-export type SqlName = "claim" | "ensure_tenant" | "find_run_by_key" | "get_run" | "start_run";
+export type SqlName =
+  | "checkpoint"
+  | "claim"
+  | "ensure_tenant"
+  | "find_run_by_key"
+  | "get_run"
+  | "load_steps"
+  | "record_attempt"
+  | "start_run";
 
 const cache = new Map<SqlName, string>();
 
