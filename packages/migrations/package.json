@@ -1,6 +1,6 @@
 {
   "name": "@tenaz/migrations",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Tenaz database schema as numbered SQL migrations, and a runner.",
   "private": true,
   "license": "UNLICENSED",
