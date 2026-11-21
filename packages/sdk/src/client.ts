@@ -1,4 +1,19 @@
-import { ensureTenant, getRun, requestCancel, sendSignal, startRun, type CancelResult, type RunRecord, type SentSignal } from "@tenaz/core";
+import {
+  deleteSchedule,
+  ensureTenant,
+  getRun,
+  getSchedule,
+  listSchedules,
+  requestCancel,
+  sendSignal,
+  setSchedulePaused,
+  startRun,
+  upsertSchedule,
+  type CancelResult,
+  type RunRecord,
+  type ScheduleRecord,
+  type SentSignal,
+} from "@tenaz/core";
 import pg from "pg";
 import { RunFailedError, RunNotFoundError, TenazError, WaitTimeoutError } from "./errors.ts";
 import { silentLogger, type Logger } from "./logger.ts";
@@ -42,6 +57,17 @@ export interface RunHandle<O> {
   readonly created: boolean;
   /** Waits for the run to finish. Throws RunFailedError if it failed or was cancelled. */
   result(options?: WaitOptions): Promise<O>;
+}
+
+export interface ScheduleOptions {
+  /** Five fields (minute first) or six (seconds first), e.g. "0 9 1 * *" for 09:00 on the 1st. */
+  readonly cron: string;
+  /** IANA time zone the pattern is read in, e.g. "America/Bogota". Defaults to UTC. */
+  readonly timezone?: string;
+  readonly queue?: string;
+  readonly priority?: number;
+  /** Leave out to keep an existing schedule's paused state. */
+  readonly paused?: boolean;
 }
 
 export type ClientWorkerOptions = Omit<WorkerOptions, "db" | "createListenClient" | "logger"> & {
@@ -123,6 +149,57 @@ export class Tenaz {
     const result = await requestCancel(this.pool, { runId, reason: options.reason ?? null });
     if (!result) throw new RunNotFoundError(runId);
     return result;
+  }
+
+  /**
+   * Creates or replaces a cron schedule (design 3.9). Workers start one run of `workflow` per slot, with the
+   * idempotency key sched:<id>:<slot>.
+   */
+  async schedule<I, O>(name: string, workflow: Workflow<I, O>, input: I, options: ScheduleOptions): Promise<ScheduleRecord> {
+    this.#assertOpen();
+    return upsertSchedule(this.pool, {
+      tenantId: await this.#tenant(),
+      namespace: this.namespace,
+      name,
+      cron: options.cron,
+      workflowName: workflow.name,
+      workflowVersion: workflow.version,
+      input,
+      ...(options.timezone === undefined ? {} : { timezone: options.timezone }),
+      ...(options.queue === undefined ? {} : { queue: options.queue }),
+      ...(options.priority === undefined ? {} : { priority: options.priority }),
+      ...(options.paused === undefined ? {} : { paused: options.paused }),
+    });
+  }
+
+  async getSchedule(name: string): Promise<ScheduleRecord | null> {
+    return getSchedule(this.pool, { tenantId: await this.#tenant(), namespace: this.namespace, name });
+  }
+
+  async listSchedules(): Promise<ScheduleRecord[]> {
+    return listSchedules(this.pool, { tenantId: await this.#tenant(), namespace: this.namespace });
+  }
+
+  pauseSchedule(name: string): Promise<ScheduleRecord> {
+    return this.#setPaused(name, true);
+  }
+
+  /** Resumes a paused schedule from the first slot after now; slots missed while paused do not fire. */
+  resumeSchedule(name: string): Promise<ScheduleRecord> {
+    return this.#setPaused(name, false);
+  }
+
+  /** Deletes a schedule. Runs it already started carry on. */
+  async deleteSchedule(name: string): Promise<boolean> {
+    this.#assertOpen();
+    return deleteSchedule(this.pool, { tenantId: await this.#tenant(), namespace: this.namespace, name });
+  }
+
+  async #setPaused(name: string, paused: boolean): Promise<ScheduleRecord> {
+    this.#assertOpen();
+    const schedule = await setSchedulePaused(this.pool, { tenantId: await this.#tenant(), namespace: this.namespace, name, paused });
+    if (!schedule) throw new TenazError(`There is no schedule called ${name}`);
+    return schedule;
   }
 
   /** Waits for a run to finish and returns its output. */

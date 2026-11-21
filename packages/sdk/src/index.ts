@@ -2,6 +2,7 @@ export {
   Tenaz,
   type ClientWorkerOptions,
   type RunHandle,
+  type ScheduleOptions,
   type StartOptions,
   type TenazOptions,
   type WaitOptions,
@@ -25,7 +26,7 @@ export {
   WorkerStoppingError,
   type SerializedError,
 } from "./errors.ts";
-export type { CancelResult, RunRecord, RunStatus, SentSignal, TxClient } from "@tenaz/core";
+export type { CancelResult, RunRecord, RunStatus, ScheduleRecord, SentSignal, TxClient } from "@tenaz/core";
 export { executeRun, type ExecutorDeps, type RunOutcome } from "./executor.ts";
 export { consoleLogger, silentLogger, type LogFields, type Logger, type LogLevel } from "./logger.ts";
 export { backoffDelay, resolveRetryPolicy, type BackoffOptions, type RetryOptions, type RetryPolicy } from "./retry.ts";

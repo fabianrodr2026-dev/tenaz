@@ -1,4 +1,4 @@
-import { claimRuns, heartbeat, reapExpiredLeases, releaseRun, type ClaimedRun, type Queryable } from "@tenaz/core";
+import { canConnect, claimRuns, heartbeat, reapExpiredLeases, releaseRun, runSchedulerTick, type ClaimedRun, type Queryable } from "@tenaz/core";
 import { randomUUID } from "node:crypto";
 import type { Client } from "pg";
 import { LeaseLostError, WorkerStoppingError } from "./errors.ts";
@@ -21,12 +21,14 @@ export interface WorkerOptions {
   readonly heartbeatMs?: number;
   /** Poll interval when no NOTIFY arrives. Defaults to 1 s, with jitter. */
   readonly pollMs?: number;
-  /** How often this worker runs the reaper. Defaults to 5 s. */
+  /** How often this worker runs the reaper and the scheduler tick. Defaults to 5 s. */
   readonly reaperMs?: number;
   /** On stop, how long in-flight runs may take to finish before they are given back. Defaults to 10 s. */
   readonly shutdownGraceMs?: number;
   /** Retry delays longer than this release the lease and sleep in the database. Defaults to 5 s. */
   readonly longRetryDelayMs?: number;
+  /** Fire due cron schedules (design 3.9). Defaults to true; safe on every worker at once. */
+  readonly scheduler?: boolean;
   readonly logger?: Logger;
   readonly onRunFinished?: (event: RunFinished) => void;
   readonly workerId?: string;
@@ -71,6 +73,7 @@ export class Worker {
   readonly #reaperMs: number;
   readonly #graceMs: number;
   readonly #longRetryDelayMs: number | undefined;
+  readonly #scheduler: boolean;
   readonly #logger: Logger;
   readonly #onRunFinished: ((event: RunFinished) => void) | undefined;
 
@@ -104,6 +107,7 @@ export class Worker {
     this.#reaperMs = options.reaperMs ?? 5_000;
     this.#graceMs = options.shutdownGraceMs ?? 10_000;
     this.#longRetryDelayMs = options.longRetryDelayMs;
+    this.#scheduler = options.scheduler ?? true;
     this.queue = options.queue ?? "default";
     this.id = options.workerId ?? randomUUID();
     this.#db = options.db;
@@ -295,6 +299,13 @@ export class Worker {
       }
     } catch (error) {
       this.#logger.warn("reaper failed", { error });
+    }
+    if (!this.#scheduler || !canConnect(this.#db)) return;
+    try {
+      const fired = await runSchedulerTick(this.#db);
+      if (fired.length > 0) this.#logger.info("fired schedules", { count: fired.length });
+    } catch (error) {
+      this.#logger.warn("scheduler tick failed", { error });
     }
   }
 

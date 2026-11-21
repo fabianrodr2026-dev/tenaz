@@ -8,6 +8,7 @@ import {
   signalWorkflow,
   sleepyWorkflow,
   startRecordingMock,
+  tickWorkflow,
   transferWorkflow,
   type CancellableInput,
   type LinearInput,
@@ -16,6 +17,7 @@ import {
   type TransferInput,
 } from "@tenaz/chaos-workloads";
 import { migrate } from "@tenaz/migrations";
+import { ensureTenant, setSchedulePaused, upsertSchedule } from "@tenaz/core";
 import { Tenaz, type Workflow } from "@tenaz/sdk";
 import { createDatabase, databaseUrl, dropDatabase, repoMigrationsDir, uniqueDatabaseName } from "@tenaz/testkit/databases";
 import { startTestServer, type TestServer } from "@tenaz/testkit/server";
@@ -220,7 +222,27 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
       }
     })();
 
+    // A schedule fires every second for the whole run (I8), and is paused before the runs settle.
+    const tenantId = await retry(() => ensureTenant(pool!, "chaos"));
+    {
+      await retry(() =>
+        upsertSchedule(pool!, {
+          tenantId,
+          namespace: "default",
+          name: "chaos-every-second",
+          cron: "* * * * * *",
+          workflowName: tickWorkflow.name,
+          workflowVersion: tickWorkflow.version,
+          input: { n: settings.seed },
+          queue: QUEUE,
+        }),
+      );
+    }
+
     await Promise.all([starting, injecting]);
+    {
+      await retry(() => setSchedulePaused(pool!, { tenantId, namespace: "default", name: "chaos-every-second", paused: true }));
+    }
     await Promise.all(signals);
     await at(settings.durationMs);
     await Promise.all(recoveries);
