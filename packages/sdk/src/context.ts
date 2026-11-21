@@ -39,6 +39,7 @@ import {
   StepError,
 } from "./errors.ts";
 import { backoffDelay, resolveRetryPolicy, type RetryOptions } from "./retry.ts";
+import type { RunSpan } from "./tracing.ts";
 import type { Workflow } from "./workflow.ts";
 
 export interface StepInfo {
@@ -167,6 +168,8 @@ export interface RunContextOptions {
   readonly cancelRequested?: boolean;
   /** Aborted by the worker when a heartbeat shows the run was asked to cancel. */
   readonly cancelSignal?: AbortSignal | undefined;
+  /** The tracing span of this execution: each step attempt gets a span under it. */
+  readonly span?: RunSpan | undefined;
 }
 
 /** The step saved where a cancellation was delivered, so a replay delivers it at the same point. */
@@ -197,6 +200,7 @@ export class RunContext implements WorkflowContext {
   /** Database clock minus local clock, to set local timers for database wake times. */
   #clockOffsetMs = 0;
   #cancelRequested = false;
+  readonly #span: RunSpan | undefined;
   #cancelDelivered = false;
 
   constructor(options: RunContextOptions) {
@@ -211,6 +215,7 @@ export class RunContext implements WorkflowContext {
     this.#longRetryDelayMs = options.longRetryDelayMs ?? 5_000;
     this.signal = options.signal ? AbortSignal.any([options.signal, this.#internal.signal]) : this.#internal.signal;
     this.#cancelRequested = options.cancelRequested ?? false;
+    this.#span = options.span;
     options.cancelSignal?.addEventListener("abort", () => void this.#onCancelRequested(), { once: true });
   }
 
@@ -368,7 +373,15 @@ export class RunContext implements WorkflowContext {
 
     for (let attempt = (previous?.attempts ?? 0) + 1; ; attempt++) {
       this.#throwIfStopped();
-      const result = await attemptOnce(attempt);
+      const stepSpan = this.#span?.startStep({ name, seq, kind, attempt });
+      let result: Awaited<ReturnType<typeof attemptOnce>>;
+      try {
+        result = await attemptOnce(attempt);
+      } catch (error) {
+        stepSpan?.end(serializeError(error));
+        throw error;
+      }
+      stepSpan?.end(result.ok ? null : serializeError(result.error));
       if (result.ok) return decode(result.encodedOutput) as T;
 
       this.#throwIfStopped();

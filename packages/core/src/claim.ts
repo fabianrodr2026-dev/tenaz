@@ -29,6 +29,7 @@ export interface ClaimedRun {
   readonly cancelRequested: boolean;
   /** How many times the run has been claimed, this claim included. */
   readonly claims: number;
+  readonly traceContext: Readonly<Record<string, string>> | null;
 }
 
 export async function claimRuns(db: Queryable, params: ClaimParams): Promise<ClaimedRun[]> {
@@ -45,6 +46,7 @@ export async function claimRuns(db: Queryable, params: ClaimParams): Promise<Cla
     fencing_token: string;
     cancel_requested: boolean;
     claims: number;
+    trace_context: Record<string, string> | null;
   }>(sql("claim"), [
     params.queue,
     params.limit,
@@ -62,5 +64,6 @@ export async function claimRuns(db: Queryable, params: ClaimParams): Promise<Cla
     fencingToken: toBigInt(row.fencing_token),
     cancelRequested: row.cancel_requested,
     claims: row.claims,
+    traceContext: row.trace_context,
   }));
 }

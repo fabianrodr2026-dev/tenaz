@@ -15,6 +15,7 @@ import { LeaseLostError, WorkerStoppingError } from "./errors.ts";
 import { executeRun, type RunOutcome } from "./executor.ts";
 import { silentLogger, type Logger } from "./logger.ts";
 import type { TenazMetrics } from "./metrics.ts";
+import type { Tracer } from "./tracing.ts";
 import { WorkflowRegistry, type Workflow } from "./workflow.ts";
 
 export interface WorkerOptions {
@@ -42,6 +43,8 @@ export interface WorkerOptions {
   readonly scheduler?: boolean;
   /** Where to count claims, outcomes, durations, lost leases and recoveries. */
   readonly metrics?: TenazMetrics;
+  /** Gets a span per run execution and per step attempt (design 6.4). */
+  readonly tracer?: Tracer;
   readonly logger?: Logger;
   readonly onRunFinished?: (event: RunFinished) => void;
   readonly workerId?: string;
@@ -88,6 +91,7 @@ export class Worker {
   readonly #longRetryDelayMs: number | undefined;
   readonly #scheduler: boolean;
   readonly #metrics: TenazMetrics | undefined;
+  readonly #tracer: Tracer | undefined;
   readonly #logger: Logger;
   readonly #onRunFinished: ((event: RunFinished) => void) | undefined;
 
@@ -123,6 +127,7 @@ export class Worker {
     this.#longRetryDelayMs = options.longRetryDelayMs;
     this.#scheduler = options.scheduler ?? true;
     this.#metrics = options.metrics;
+    this.#tracer = options.tracer;
     this.queue = options.queue ?? "default";
     this.id = options.workerId ?? randomUUID();
     this.#db = options.db;
@@ -226,6 +231,7 @@ export class Worker {
         workerId: this.id,
         registry: this.#registry,
         logger: this.#logger,
+        tracer: this.#tracer,
         ...(this.#longRetryDelayMs === undefined ? {} : { longRetryDelayMs: this.#longRetryDelayMs }),
       },
       execution.controller.signal,

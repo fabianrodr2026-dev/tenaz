@@ -32,6 +32,8 @@ export interface RunRecord {
   readonly createdAt: Date;
   readonly startedAt: Date | null;
   readonly finishedAt: Date | null;
+  /** What the run was started with for tracing, e.g. { traceparent }. */
+  readonly traceContext: Readonly<Record<string, string>> | null;
 }
 
 export interface StartRunParams {
@@ -45,6 +47,8 @@ export interface StartRunParams {
   readonly idempotencyKey?: string | null;
   /** Higher runs are claimed first. Defaults to 0. */
   readonly priority?: number;
+  /** Saved with the run for tracing (design 6.4), e.g. { traceparent }. */
+  readonly traceContext?: Readonly<Record<string, string>> | null;
 }
 
 export interface StartRunResult {
@@ -78,6 +82,7 @@ export async function startRun(db: Queryable, params: StartRunParams): Promise<S
     input,
     key,
     priority,
+    params.traceContext ? JSON.stringify(params.traceContext) : null,
   ]);
   if (created.rows[0]) return { id: created.rows[0].id, created: true };
 
@@ -141,6 +146,7 @@ interface RunRow {
   created_at: Date;
   started_at: Date | null;
   finished_at: Date | null;
+  trace_context: Record<string, string> | null;
 }
 
 function toRunRecord(row: RunRow): RunRecord {
@@ -169,5 +175,6 @@ function toRunRecord(row: RunRow): RunRecord {
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
+    traceContext: row.trace_context,
   };
 }

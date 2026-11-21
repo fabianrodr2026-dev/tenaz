@@ -51,6 +51,8 @@ export interface StartOptions {
   readonly queue?: string;
   /** Higher runs are claimed first. Defaults to 0. */
   readonly priority?: number;
+  /** Saved with the run for tracing, e.g. { traceparent }: every execution, and every child run, gets it. */
+  readonly traceContext?: Readonly<Record<string, string>>;
 }
 
 export interface WaitOptions {
@@ -136,6 +138,7 @@ export class Tenaz {
       input,
       idempotencyKey: options.idempotencyKey ?? null,
       priority: options.priority ?? 0,
+      traceContext: options.traceContext ?? null,
     });
     if (created) this.#metrics.runsStarted.inc();
     return { id, created, result: (wait) => this.result<O>(id, wait) };

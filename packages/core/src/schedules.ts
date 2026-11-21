@@ -196,6 +196,7 @@ export async function runSchedulerTick(pool: Connectable, options: { readonly li
         JSON.stringify(schedule.input),
         idempotencyKey,
         schedule.priority,
+        null,
       ]);
       let runId = created.rows[0]?.id;
       if (!runId) {
