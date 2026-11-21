@@ -65,6 +65,43 @@ export class StepError extends TenazError {
   }
 }
 
+/** A run that was waited on ended as failed or cancelled. */
+export class RunFailedError extends TenazError {
+  override name = "RunFailedError";
+  readonly runId: string;
+  readonly status: "failed" | "cancelled";
+  /** The error stored on the run. */
+  readonly error: SerializedError;
+
+  constructor(runId: string, status: "failed" | "cancelled", error: SerializedError) {
+    super(`Run ${runId} ${status}: ${error.message}`);
+    this.runId = runId;
+    this.status = status;
+    this.error = error;
+  }
+}
+
+export class RunNotFoundError extends TenazError {
+  override name = "RunNotFoundError";
+  readonly runId: string;
+
+  constructor(runId: string) {
+    super(`Run ${runId} does not exist`);
+    this.runId = runId;
+  }
+}
+
+/** Waiting for a run's result took longer than allowed. The run itself carries on. */
+export class WaitTimeoutError extends TenazError {
+  override name = "WaitTimeoutError";
+  readonly runId: string;
+
+  constructor(runId: string, timeoutMs: number) {
+    super(`Run ${runId} did not finish within ${timeoutMs} ms`);
+    this.runId = runId;
+  }
+}
+
 /** Tenaz's own database calls failed. The run is left for the reaper to recover; it is not failed. */
 export class EngineUnavailableError extends TenazError {
   override name = "EngineUnavailableError";
