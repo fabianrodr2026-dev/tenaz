@@ -4,10 +4,12 @@ import {
   CHAOS_SCHEMA_SQL,
   createWorkloads,
   randomFrom,
+  signalWorkflow,
   sleepyWorkflow,
   startRecordingMock,
   transferWorkflow,
   type LinearInput,
+  type SignalInput,
   type SleepyInput,
   type TransferInput,
 } from "@tenaz/chaos-workloads";
@@ -121,16 +123,32 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
       leaseMs: settings.leaseMs,
       kinds: settings.faults,
     });
-    // 50% linear runs (ctx.step against the mock), 30% bank transfers (ctx.tx), 20% sleeps.
+    // 40% linear runs (ctx.step against the mock), 30% bank transfers (ctx.tx), 15% sleeps, 15% signals.
+    const signals: Promise<unknown>[] = [];
     const runPlan = Array.from({ length: settings.runs }, (_, i) => {
       const atMs = Math.round(random.next() * settings.durationMs * 0.7);
       const idempotencyKey = `chaos:${settings.seed}:${i}`;
       const kind = random.next();
-      if (kind < 0.2) {
+      if (kind < 0.15) {
+        const input: SignalInput = { value: random.int(1, 1_000) };
+        const delayMs = random.int(0, 2_000);
+        const sendTwice = random.next() < 0.3;
+        return {
+          atMs,
+          start: async () => {
+            const handle = await tenaz.start(signalWorkflow, input, { queue: QUEUE, idempotencyKey });
+            // The signal comes later, sometimes twice with the same dedup key, like a webhook retried.
+            const send = () => retry(() => tenaz.signal(handle.id, "go", input, { dedupKey: `go:${idempotencyKey}` }));
+            signals.push(sleep(delayMs).then(send).then(() => (sendTwice ? send() : undefined)));
+            return handle;
+          },
+        };
+      }
+      if (kind < 0.3) {
         const input: SleepyInput = { value: random.int(1, 1_000), napMs: random.int(100, 1_500) };
         return { atMs, start: () => tenaz.start(sleepyWorkflow, input, { queue: QUEUE, idempotencyKey }) };
       }
-      if (kind < 0.5) {
+      if (kind < 0.6) {
         const from = random.int(1, ACCOUNTS);
         const to = 1 + ((from + random.int(0, ACCOUNTS - 2)) % ACCOUNTS);
         const input: TransferInput = { from, to, amount: random.int(1, 50) };
@@ -182,6 +200,7 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
     })();
 
     await Promise.all([starting, injecting]);
+    await Promise.all(signals);
     await at(settings.durationMs);
     await Promise.all(recoveries);
     for (const worker of workers) if (!worker.alive) worker.start();

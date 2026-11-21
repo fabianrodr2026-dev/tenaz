@@ -2,6 +2,7 @@ import {
   canConnect,
   checkpoint,
   completeWait,
+  consumeSignal,
   decode,
   parseDuration,
   recordAttempt,
@@ -10,6 +11,7 @@ import {
   serializeError,
   startWait,
   suspendRun,
+  suspendWaiting,
   type AttemptRecord,
   type Duration,
   type Queryable,
@@ -65,12 +67,27 @@ export interface WorkflowContext {
   sleep(name: string, duration: Duration): Promise<void>;
   /** Sleeps until a point in time. A time already past returns at once. */
   sleepUntil(name: string, at: Date): Promise<void>;
+  /**
+   * Waits for a signal sent with tenaz.signal(runId, name, payload) and returns its payload (design 3.7).
+   * Signals that arrived earlier are taken oldest first, each by one wait. Returns null when the timeout or
+   * the deadline passes first. The run gives up its lease while it waits.
+   */
+  waitForEvent<T = unknown>(name: string, options?: WaitForEventOptions): Promise<T | null>;
+}
+
+export interface WaitForEventOptions {
+  /** Give up after this long, e.g. "3d". */
+  readonly timeout?: Duration;
+  /** Give up at this time. */
+  readonly until?: Date;
 }
 
 interface BlockedWait {
   readonly seq: number;
   readonly kind: WaitKind;
   readonly wakeAt: Date | null;
+  /** For signal waits: the signal name. */
+  readonly signal?: string;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
   timer?: NodeJS.Timeout;
@@ -295,40 +312,48 @@ export class RunContext implements WorkflowContext {
     }
   }
 
-  /** Parks a branch on a wait. It resolves in place (a sleep's timer), or rejects when the run suspends. */
-  #block(spec: { seq: number; kind: WaitKind; wakeAt: Date | null }): Promise<unknown> {
+  /** Parks a branch on a wait. It resolves in place (a timer, a signal), or rejects when the run suspends. */
+  #block(spec: { seq: number; kind: WaitKind; wakeAt: Date | null; signal?: string }): Promise<unknown> {
     this.#throwIfStopped();
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     promise.catch(() => {}); // a branch the workflow abandoned must not raise an unhandled rejection
     const wait: BlockedWait = { ...spec, resolve, reject };
     this.#waiting.add(wait);
-    if (spec.kind === "sleep" && spec.wakeAt) this.#armTimer(wait, spec.wakeAt);
+    this.#armTimer(wait);
     if (this.#active === 0) this.#scheduleCheck();
     return promise;
   }
 
-  /** While other branches keep the run busy, a sleep completes in place when its time comes. */
-  #armTimer(wait: BlockedWait, wakeAt: Date): void {
-    const delay = Math.max(0, wakeAt.getTime() - (Date.now() + this.#clockOffsetMs)) + 5;
-    wait.timer = setTimeout(() => void this.#fireTimer(wait, wakeAt), delay);
+  /** While other branches keep the run busy, a wait with a wake time finishes in place when the time comes. */
+  #armTimer(wait: BlockedWait): void {
+    if (!wait.wakeAt) return;
+    const delay = Math.max(0, wait.wakeAt.getTime() - (Date.now() + this.#clockOffsetMs)) + 5;
+    wait.timer = setTimeout(() => void this.#tryFinish(wait, true), delay);
   }
 
-  async #fireTimer(wait: BlockedWait, wakeAt: Date): Promise<void> {
+  /** Tries to finish a blocked wait now: a sleep whose time has come, a signal that arrived, a timeout. */
+  async #tryFinish(wait: BlockedWait, rearm: boolean): Promise<void> {
     if (this.#problem || this.#closed || this.#suspending || !this.#waiting.has(wait)) return;
-    let completed: boolean;
+    let outcome: { done: true; value: unknown } | { done: false };
     try {
-      completed = await this.#tracked(() => this.#completeSleep(wait.seq));
+      outcome = await this.#tracked(() => this.#finishWait(wait));
     } catch (error) {
       this.#waiting.delete(wait);
       wait.reject(error instanceof Error ? error : new Error(String(error)));
       return;
     }
-    if (completed) {
+    if (outcome.done) {
       this.#waiting.delete(wait);
-      wait.resolve(undefined);
-    } else {
-      this.#armTimer(wait, wakeAt);
+      wait.resolve(outcome.value);
+    } else if (rearm) {
+      this.#armTimer(wait);
     }
+  }
+
+  async #finishWait(wait: BlockedWait): Promise<{ done: true; value: unknown } | { done: false }> {
+    if (wait.kind === "sleep") return (await this.#completeSleep(wait.seq)) ? { done: true, value: undefined } : { done: false };
+    if (wait.kind === "wait" && wait.signal !== undefined) return this.#consume(wait.seq, wait.signal);
+    return { done: false };
   }
 
   /**
@@ -353,15 +378,83 @@ export class RunContext implements WorkflowContext {
     const wakeAt = times.length > 0 ? new Date(Math.min(...times.map((t) => t.getTime()))) : null;
     const status = waits.every((w) => w.kind === "sleep") ? "sleeping" : "waiting";
     const reason = [...new Set(waits.map((w) => w.kind))].join(",");
+    const signalNames = [...new Set(waits.flatMap((w) => (w.signal === undefined ? [] : [w.signal])))];
+
     let failure: Error;
     try {
-      await this.#suspend({ status, wakeAt, reason });
+      if (signalNames.length === 0) {
+        await this.#suspend({ status, wakeAt, reason });
+      } else {
+        const db = this.#db;
+        if (!canConnect(db)) throw new TypeError("Waiting for signals needs a pg pool that can hand out a connection");
+        const outcome = await this.#engine(() =>
+          suspendWaiting(db, { ...this.#lease(), status, wakeAt, signalNames, reason }),
+        );
+        if (outcome === "lease_lost") this.#leaseLost("suspend rejected");
+        if (outcome === "retry") {
+          // A signal arrived before the run could suspend: hand it out and look again.
+          this.#suspending = false;
+          for (const wait of waits) this.#armTimer(wait);
+          await Promise.all(waits.filter((w) => w.signal !== undefined).map((w) => this.#tryFinish(w, false)));
+          if (this.#active === 0 && this.#waiting.size > 0) this.#scheduleCheck();
+          return;
+        }
+        const error = new RunSuspendedError(this.runId, reason);
+        this.#setProblem({ kind: "suspended", error });
+        throw error;
+      }
       failure = new Error("suspended");
     } catch (error) {
       failure = error instanceof Error ? error : new Error(String(error));
     }
     this.#waiting.clear();
     for (const wait of waits) wait.reject(failure);
+  }
+
+  async waitForEvent<T = unknown>(name: string, options: WaitForEventOptions = {}): Promise<T | null> {
+    if (options.until !== undefined && options.timeout !== undefined) throw new TypeError("Give until or timeout, not both");
+    if (options.until !== undefined && (!(options.until instanceof Date) || Number.isNaN(options.until.getTime()))) {
+      throw new TypeError("until must be a valid Date");
+    }
+    const timing =
+      options.until !== undefined
+        ? { wakeAt: options.until }
+        : options.timeout !== undefined
+          ? { delayMs: parseDuration(options.timeout) }
+          : { wakeAt: null };
+
+    requireStepName(name);
+    const seq = this.#nextSeq++;
+    const saved = this.#replayed(seq, name, "wait");
+    if (saved?.status === "completed") return decode(saved.encodedOutput) as T | null;
+    if (!canConnect(this.#db)) throw new TypeError("ctx.waitForEvent needs a pg pool that can hand out a connection");
+    this.#throwIfStopped();
+
+    const pending = await this.#tracked(async () => {
+      let wakeAt = saved?.wakeAt ?? null;
+      if (!saved) {
+        const started = await this.#engine(() => startWait(this.#db, { ...this.#lease(), seq, name, kind: "wait", ...timing }));
+        if (!started) this.#leaseLost("wait rejected");
+        this.#clockOffsetMs = started.dbNow.getTime() - Date.now();
+        wakeAt = started.wakeAt;
+      }
+      const outcome = await this.#consume(seq, name);
+      return outcome.done ? outcome : { done: false as const, wakeAt };
+    });
+    if (pending.done) return pending.value as T | null;
+    return (await this.#block({ seq, kind: "wait", wakeAt: pending.wakeAt, signal: name })) as T | null;
+  }
+
+  /** Takes the oldest unconsumed signal for a wait step, or its timeout. */
+  async #consume(seq: number, signal: string): Promise<{ done: true; value: unknown } | { done: false }> {
+    const db = this.#db;
+    if (!canConnect(db)) throw new TypeError("Waiting for signals needs a pg pool that can hand out a connection");
+    const result = await this.#engine(() => consumeSignal(db, { ...this.#lease(), seq, signal }));
+    if (result.status === "lease_lost") this.#leaseLost("signal wait rejected");
+    if (result.status === "consumed") return { done: true, value: decode(result.encodedPayload) };
+    if (result.status === "timed_out") return { done: true, value: null };
+    this.#clockOffsetMs = result.dbNow.getTime() - Date.now();
+    return { done: false };
   }
 
   /** The workflow has returned or thrown: stop timers and never suspend after this. */

@@ -2,16 +2,25 @@ import { readFileSync } from "node:fs";
 
 /** Every statement the engine runs. Each name is a file in ./sql/. */
 export type SqlName =
+  | "any_unconsumed_signal"
   | "checkpoint"
   | "claim"
   | "complete_wait"
   | "ensure_tenant"
   | "find_run_by_key"
+  | "find_signal_by_dedup"
   | "finish_run"
   | "get_run"
   | "heartbeat"
+  | "insert_signal"
   | "load_attempts"
   | "load_steps"
+  | "lock_run"
+  | "lock_run_guarded"
+  | "mark_signal_consumed"
+  | "next_signal"
+  | "notify_queue"
+  | "pending_wait_step"
   | "reaper"
   | "record_attempt"
   | "record_history"
@@ -19,7 +28,8 @@ export type SqlName =
   | "start_run"
   | "start_wait"
   | "suspend_run"
-  | "tx_guard";
+  | "tx_guard"
+  | "wake_waiting_run";
 
 const cache = new Map<SqlName, string>();
 

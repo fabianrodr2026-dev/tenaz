@@ -1,4 +1,4 @@
-import { ensureTenant, getRun, startRun, type RunRecord } from "@tenaz/core";
+import { ensureTenant, getRun, sendSignal, startRun, type RunRecord, type SentSignal } from "@tenaz/core";
 import pg from "pg";
 import { RunFailedError, RunNotFoundError, TenazError, WaitTimeoutError } from "./errors.ts";
 import { silentLogger, type Logger } from "./logger.ts";
@@ -101,6 +101,17 @@ export class Tenaz {
 
   getRun(runId: string): Promise<RunRecord | null> {
     return getRun(this.pool, runId);
+  }
+
+  /**
+   * Sends a signal to a run (design 3.7). A run waiting for it with ctx.waitForEvent is woken. With a dedupKey,
+   * sending the same signal again stores nothing new, e.g. when a webhook is delivered twice.
+   */
+  async signal(runId: string, name: string, payload: unknown = null, options: { readonly dedupKey?: string } = {}): Promise<SentSignal> {
+    this.#assertOpen();
+    const sent = await sendSignal(this.pool, { runId, name, payload, dedupKey: options.dedupKey ?? null });
+    if (!sent) throw new RunNotFoundError(runId);
+    return sent;
   }
 
   /** Waits for a run to finish and returns its output. */

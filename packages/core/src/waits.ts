@@ -51,11 +51,20 @@ export async function completeWait(
   db: Queryable,
   params: LeaseRef & { readonly workerId?: string | null; readonly seq: number; readonly output: unknown; readonly onlyIfDue: boolean },
 ): Promise<CompleteWaitResult> {
+  return completeWaitEncoded(db, params, encodeText(params.output));
+}
+
+/** completeWait with an output that is already encoded, e.g. a signal's stored payload. */
+export async function completeWaitEncoded(
+  db: Queryable,
+  params: LeaseRef & { readonly workerId?: string | null; readonly seq: number; readonly onlyIfDue: boolean },
+  encodedOutput: string,
+): Promise<CompleteWaitResult> {
   const { rows } = await db.query<{ owned: number; completed: number; db_now: Date }>(sql("complete_wait"), [
     params.runId,
     params.fencingToken,
     params.seq,
-    encodeText(params.output),
+    encodedOutput,
     params.onlyIfDue,
     params.workerId ?? null,
   ]);

@@ -1,20 +1,11 @@
-import type { PoolClient } from "pg";
 import { encodeText } from "./codec.ts";
-import type { Queryable } from "./db.ts";
+import type { Connectable, Queryable } from "./db.ts";
 import { TenazError } from "./errors.ts";
 import { sql } from "./sql.ts";
 import { checkpoint } from "./steps.ts";
 
 /** The SQL handle a ctx.tx step receives. It runs inside Tenaz's transaction. */
 export type TxClient = Queryable;
-
-export interface Connectable {
-  connect(): Promise<PoolClient>;
-}
-
-export function canConnect(db: Queryable): db is Queryable & Connectable {
-  return typeof (db as Partial<Connectable>).connect === "function";
-}
 
 export type TxOutcome =
   | { readonly kind: "committed"; readonly encodedOutput: unknown }
