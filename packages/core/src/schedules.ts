@@ -1,6 +1,6 @@
 import { Cron } from "croner";
 import { decode, encodeText } from "./codec.ts";
-import { inTransaction, requireName, type Connectable, type Queryable } from "./db.ts";
+import { inTransaction, isUuid, requireName, type Connectable, type Queryable } from "./db.ts";
 import { sql } from "./sql.ts";
 
 export interface ScheduleRecord {
@@ -139,6 +139,18 @@ export async function getSchedule(db: Queryable, key: ScheduleKey): Promise<Sche
 export async function listSchedules(db: Queryable, scope: Omit<ScheduleKey, "name">): Promise<ScheduleRecord[]> {
   const { rows } = await db.query<ScheduleRow>(sql("list_schedules"), [scope.tenantId, scope.namespace]);
   return rows.map(toRecord);
+}
+
+export async function getScheduleById(db: Queryable, id: string): Promise<ScheduleRecord | null> {
+  if (!isUuid(id)) return null;
+  const { rows } = await db.query<ScheduleRow>(sql("get_schedule_by_id"), [id]);
+  return rows[0] ? toRecord(rows[0]) : null;
+}
+
+/** Every schedule of every tenant, with the tenant's name, for operators. */
+export async function listAllSchedules(db: Queryable): Promise<(ScheduleRecord & { readonly tenantName: string })[]> {
+  const { rows } = await db.query<ScheduleRow & { tenant_name: string }>(sql("list_all_schedules"));
+  return rows.map((row) => ({ ...toRecord(row), tenantName: row.tenant_name }));
 }
 
 export async function deleteSchedule(db: Queryable, key: ScheduleKey): Promise<boolean> {

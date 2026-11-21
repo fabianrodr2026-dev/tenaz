@@ -1,4 +1,6 @@
-import type { QueueHealth } from "@tenaz/core";
+import { renderHealth, type QueueHealth } from "@tenaz/core";
+
+export { renderHealth };
 
 type Labels = Record<string, string>;
 
@@ -114,28 +116,6 @@ export class TenazMetrics {
   render(health?: QueueHealth): string {
     return this.registry.render() + (health ? renderHealth(health) : "");
   }
-}
-
-/** Queue depth, oldest claimable run, dead rows and the oldest transaction as Prometheus gauges. */
-export function renderHealth(health: QueueHealth): string {
-  const lines = [
-    "# HELP tenaz_queue_depth Unfinished runs, by queue and status.",
-    "# TYPE tenaz_queue_depth gauge",
-    ...health.depth.map((d) => `tenaz_queue_depth${formatLabels({ queue: d.queue, status: d.status })} ${d.count}`),
-    "# HELP tenaz_queue_oldest_pending_seconds How long the oldest claimable run of a queue has waited for a worker.",
-    "# TYPE tenaz_queue_oldest_pending_seconds gauge",
-    ...health.oldestPending.map((q) => `tenaz_queue_oldest_pending_seconds${formatLabels({ queue: q.queue })} ${formatNumber(q.seconds)}`),
-    "# HELP tenaz_dead_tuples Dead rows in a tenaz table; they pile up when cleanup is blocked.",
-    "# TYPE tenaz_dead_tuples gauge",
-    ...health.tables.map((t) => `tenaz_dead_tuples${formatLabels({ table: t.table })} ${t.dead}`),
-    "# HELP tenaz_live_tuples Live rows in a tenaz table.",
-    "# TYPE tenaz_live_tuples gauge",
-    ...health.tables.map((t) => `tenaz_live_tuples${formatLabels({ table: t.table })} ${t.live}`),
-    "# HELP tenaz_oldest_transaction_seconds Age of the oldest open transaction in the database.",
-    "# TYPE tenaz_oldest_transaction_seconds gauge",
-    `tenaz_oldest_transaction_seconds ${formatNumber(health.oldestTransactionSeconds)}`,
-  ];
-  return lines.map((line) => `${line}\n`).join("");
 }
 
 function labelKey(labelNames: readonly string[], labels: Labels | Partial<Record<string, string>>, metric: string): string {
