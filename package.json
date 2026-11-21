@@ -21,6 +21,7 @@
     "@tenaz/testkit": "workspace:*",
     "@types/node": "26.6.6",
     "eslint": "10.15.0",
+    "fast-check": "4.10.3",
     "globals": "17.14.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.73.0",
