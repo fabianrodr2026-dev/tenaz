@@ -92,7 +92,10 @@ export class RunContext implements WorkflowContext {
     this.#throwIfStopped();
     let output: Awaited<T>;
     try {
-      output = await fn({ idempotencyKey: `${this.runId}:${seq}`, attempt: 1, signal: this.signal });
+      output = await untilAborted(
+        Promise.resolve().then(() => fn({ idempotencyKey: `${this.runId}:${seq}`, attempt: 1, signal: this.signal })),
+        this.signal,
+      );
     } catch (error) {
       this.#throwIfStopped();
       return this.#failStep(seq, name, serializeError(error));
@@ -183,6 +186,19 @@ export class RunContext implements WorkflowContext {
     this.#problem = problem;
     this.#internal.abort(problem.error);
   }
+}
+
+/**
+ * Settles with `work`, or rejects with the signal's reason as soon as it aborts. Step code that ignores
+ * the signal keeps running in the background, but this execution stops waiting for it.
+ */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason as Error);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason as Error);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.finally(() => signal.removeEventListener("abort", onAbort)).then(resolve, reject);
+  });
 }
 
 function requireStepName(name: string): void {
