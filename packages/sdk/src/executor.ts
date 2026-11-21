@@ -1,0 +1,116 @@
+import {
+  decode,
+  finishRun,
+  loadSteps,
+  recordHistory,
+  releaseRun,
+  SerializationError,
+  serializeError,
+  type ClaimedRun,
+  type Queryable,
+  type StepRecord,
+} from "@tenaz/core";
+import { RunContext } from "./context.ts";
+import { WorkerStoppingError } from "./errors.ts";
+import type { Logger } from "./logger.ts";
+import type { WorkflowRegistry } from "./workflow.ts";
+
+/**
+ * - succeeded / failed: the run reached a final state.
+ * - lease_lost: another worker owns the run now; this one wrote nothing after losing it.
+ * - stopped: the worker is shutting down; it gives the run back.
+ * - abandoned: Tenaz's database failed mid-way; the lease will expire and the reaper recovers the run.
+ */
+export type RunOutcome = "succeeded" | "failed" | "lease_lost" | "stopped" | "abandoned";
+
+export interface ExecutorDeps {
+  readonly db: Queryable;
+  readonly workerId: string;
+  readonly registry: WorkflowRegistry;
+  readonly logger: Logger;
+}
+
+type Settled = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown };
+
+/** Executes one claimed run from the top, replaying its saved steps, and moves it to its next state. */
+export async function executeRun(claimed: ClaimedRun, deps: ExecutorDeps, signal?: AbortSignal): Promise<RunOutcome> {
+  const { db, workerId, registry, logger } = deps;
+  const lease = { runId: claimed.id, fencingToken: claimed.fencingToken, workerId };
+  const fields = { runId: claimed.id, workflow: claimed.workflowName, version: claimed.workflowVersion, token: claimed.fencingToken };
+
+  const workflow = registry.get(claimed.workflowName, claimed.workflowVersion);
+  if (!workflow) {
+    logger.error("claimed a workflow that is not registered", fields);
+    await releaseRun(db, lease).catch(() => false);
+    return "abandoned";
+  }
+
+  let steps: StepRecord[];
+  try {
+    steps = await loadSteps(db, claimed.id);
+  } catch (error) {
+    logger.warn("could not load the run's steps; the reaper will recover it", { ...fields, error });
+    return "abandoned";
+  }
+
+  const ctx = new RunContext({
+    db,
+    runId: claimed.id,
+    fencingToken: claimed.fencingToken,
+    workerId,
+    workflowName: claimed.workflowName,
+    workflowVersion: claimed.workflowVersion,
+    steps,
+    signal,
+  });
+
+  let result: Settled;
+  try {
+    const input = decode(claimed.encodedInput);
+    const value = await workflow.run(ctx, input as never);
+    ctx.assertFullyReplayed();
+    result = { ok: true, value };
+  } catch (error) {
+    result = { ok: false, error };
+  }
+
+  const problem = ctx.problem;
+  if (problem?.kind === "engine") {
+    logger.warn("lost the database mid-run; the reaper will recover it", { ...fields, error: problem.error });
+    return "abandoned";
+  }
+  if (problem?.kind === "lease_lost") return noteLeaseLost(problem.error.message);
+  if (signal?.aborted) {
+    if (signal.reason instanceof WorkerStoppingError) return "stopped";
+    return noteLeaseLost("aborted by the worker");
+  }
+  if (problem?.kind === "non_determinism") result = { ok: false, error: problem.error };
+
+  try {
+    let finished: boolean;
+    if (result.ok) {
+      try {
+        finished = await finishRun(db, { ...lease, status: "succeeded", output: result.value });
+      } catch (error) {
+        if (!(error instanceof SerializationError)) throw error;
+        result = { ok: false, error };
+        finished = await finishRun(db, { ...lease, status: "failed", error: serializeError(error) });
+      }
+    } else {
+      finished = await finishRun(db, { ...lease, status: "failed", error: serializeError(result.error) });
+    }
+    if (!finished) return noteLeaseLost("finish rejected");
+  } catch (error) {
+    logger.warn("could not finish the run; the reaper will recover it", { ...fields, error });
+    return "abandoned";
+  }
+
+  logger.debug(result.ok ? "run succeeded" : "run failed", fields);
+  return result.ok ? "succeeded" : "failed";
+
+  async function noteLeaseLost(reason: string): Promise<RunOutcome> {
+    logger.info("lost the lease; another worker owns the run", { ...fields, reason });
+    await recordHistory(db, { ...lease, type: "lease_lost", data: { reason } }).catch(() => {});
+    return "lease_lost";
+  }
+}
