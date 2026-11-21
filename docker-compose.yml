@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:18.7
+    command: ["postgres", "-c", "max_connections=300"]
     environment:
       POSTGRES_USER: tenaz
       POSTGRES_PASSWORD: tenaz
