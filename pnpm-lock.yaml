@@ -206,6 +206,28 @@ importers:
         specifier: 5.1.1
         version: 5.1.1(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6))
 
+  bench:
+    dependencies:
+      '@tenaz/core':
+        specifier: workspace:*
+        version: link:../packages/core
+      '@tenaz/migrations':
+        specifier: workspace:*
+        version: link:../packages/migrations
+      '@tenaz/sdk':
+        specifier: workspace:*
+        version: link:../packages/sdk
+      '@tenaz/testkit':
+        specifier: workspace:*
+        version: link:../packages/testkit
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
+
   chaos/checker:
     dependencies:
       '@tenaz/chaos-workloads':

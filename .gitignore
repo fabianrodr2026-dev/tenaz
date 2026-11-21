@@ -21,3 +21,6 @@ chaos/reports/
 
 # Built packages and the SQL copied into the migrations package
 packages/migrations/sql/*.sql
+
+# Benchmark reports
+bench/reports/

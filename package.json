@@ -20,7 +20,8 @@
     "soak": "node chaos/harness/src/main.ts --faults none --workers 4 --runs 3000 --duration 120000",
     "build": "pnpm -r --if-present build",
     "check:packages": "node scripts/check-packages.ts",
-    "check:example": "node scripts/check-example.ts"
+    "check:example": "node scripts/check-example.ts",
+    "bench": "node bench/src/main.ts"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

@@ -1,0 +1,19 @@
+{
+  "name": "@tenaz/bench",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@tenaz/core": "workspace:*",
+    "@tenaz/migrations": "workspace:*",
+    "@tenaz/sdk": "workspace:*",
+    "@tenaz/testkit": "workspace:*",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
+  }
+}
