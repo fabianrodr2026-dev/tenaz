@@ -4,6 +4,7 @@ import {
   getRun,
   getSchedule,
   listSchedules,
+  queueHealth,
   requestCancel,
   retryRun,
   sendSignal,
@@ -19,6 +20,7 @@ import {
 import pg from "pg";
 import { RunFailedError, RunNotFoundError, TenazError, WaitTimeoutError } from "./errors.ts";
 import { silentLogger, type Logger } from "./logger.ts";
+import { TenazMetrics } from "./metrics.ts";
 import { Worker, type WorkerOptions } from "./worker.ts";
 import type { Workflow } from "./workflow.ts";
 
@@ -88,6 +90,7 @@ export class Tenaz {
   readonly #listenConfig: pg.ClientConfig;
   readonly #logger: Logger;
   readonly #workers = new Set<Worker>();
+  readonly #metrics = new TenazMetrics();
   #tenantId: Promise<string> | undefined;
   #closed = false;
 
@@ -124,6 +127,7 @@ export class Tenaz {
       idempotencyKey: options.idempotencyKey ?? null,
       priority: options.priority ?? 0,
     });
+    if (created) this.#metrics.runsStarted.inc();
     return { id, created, result: (wait) => this.result<O>(id, wait) };
   }
 
@@ -242,10 +246,19 @@ export class Tenaz {
       ...rest,
       db: this.pool,
       logger: logger ?? this.#logger,
+      metrics: this.#metrics,
       createListenClient: listen ? () => new pg.Client(this.#listenConfig) : undefined,
     });
     this.#workers.add(worker);
     return worker;
+  }
+
+  /**
+   * Metrics in the Prometheus text format (design 6.4): what this client's workers did, and the queues' health
+   * read from the database. Serve it at /metrics.
+   */
+  async metrics(): Promise<string> {
+    return this.#metrics.render(await queueHealth(this.pool));
   }
 
   /** Stops the workers this client created and closes the pool if Tenaz created it. */
