@@ -10,6 +10,7 @@ export {
   recordHistory,
   releaseRun,
   suspendRun,
+  wakeStrandedRuns,
   type FinishParams,
   type HeartbeatResult,
   type HistoryEvent,

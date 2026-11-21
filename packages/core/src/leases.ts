@@ -1,5 +1,5 @@
 import { encodeText } from "./codec.ts";
-import type { Queryable } from "./db.ts";
+import { canConnect, inTransaction, type Queryable } from "./db.ts";
 import type { SerializedError } from "./errors.ts";
 import { sql } from "./sql.ts";
 
@@ -51,23 +51,36 @@ export async function reapExpiredLeases(db: Queryable, options: { readonly limit
   return rows.map((row) => ({ runId: row.id, status: row.status, recoveries: row.recoveries }));
 }
 
-/** Moves a run to its final state. False means the caller no longer holds the lease. */
+/**
+ * Moves a run to its final state. False means the caller no longer holds the lease. A child's waiting parent is
+ * woken in the same transaction, with the parent locked first (design 3.7: parents before children).
+ */
 export async function finishRun(db: Queryable, params: FinishParams): Promise<boolean> {
   const output = params.status === "succeeded" ? encodeText(params.output) : null;
   const error = params.status === "succeeded" ? null : encodeText(params.error);
-  const { rows } = await db.query<{ id: string; parent_run_id: string | null }>(sql("finish_run"), [
-    params.runId,
-    params.fencingToken,
-    params.status,
-    output,
-    error,
-    params.workerId ?? null,
-  ]);
-  const finished = rows[0];
-  if (!finished) return false;
-  // A parent waiting for this run is woken. Its own decision to wait re-checks its children under its lock.
-  if (finished.parent_run_id) await db.query(sql("wake_run"), [finished.parent_run_id, `child ${params.runId}`]);
-  return true;
+  const values = [params.runId, params.fencingToken, params.status, output, error, params.workerId ?? null];
+
+  if (!canConnect(db)) {
+    const { rows } = await db.query<{ id: string; parent_run_id: string | null }>(sql("finish_run"), values);
+    const finished = rows[0];
+    if (!finished) return false;
+    if (finished.parent_run_id) await db.query(sql("wake_run"), [finished.parent_run_id, `child ${params.runId}`]);
+    return true;
+  }
+  return inTransaction(db, async (client) => {
+    const parent = (await client.query<{ parent_run_id: string | null }>(sql("run_parent"), [params.runId])).rows[0]?.parent_run_id ?? null;
+    if (parent) await client.query(sql("lock_run"), [parent]);
+    const { rows } = await client.query(sql("finish_run"), values);
+    if (rows.length === 0) return false;
+    if (parent) await client.query(sql("wake_run"), [parent, `child ${params.runId}`]);
+    return true;
+  });
+}
+
+/** Wakes waiting runs whose child has finished or whose signal has arrived, in case a wake-up was lost. */
+export async function wakeStrandedRuns(db: Queryable, options: { readonly limit?: number } = {}): Promise<string[]> {
+  const { rows } = await db.query<{ id: string }>(sql("wake_stranded"), [options.limit ?? 100]);
+  return rows.map((r) => r.id);
 }
 
 export type SuspendParams = LeaseRef & {
