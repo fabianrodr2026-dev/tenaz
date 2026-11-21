@@ -3,6 +3,7 @@ import {
   createWorkloads,
   startRecordingMock,
   type RecordingMock,
+  type SleepyInput,
   type TransferInput,
 } from "@tenaz/chaos-workloads";
 import { Tenaz, silentLogger, type Workflow } from "@tenaz/sdk";
@@ -132,6 +133,23 @@ describe("checkInvariants", () => {
       const report = await checkInvariants({ db: database.pool, deliveries: [], applied: new Map() });
       const i5 = report.violations.filter((v) => v.invariant === "I5").map((v) => v.detail);
       expect(i5).toEqual([expect.stringContaining("total balance"), expect.stringContaining("applied 2 times")]);
+    });
+  });
+
+  it("I9: flags a sleep that completed before its wake time", async () => {
+    await scenario(async (database, mock) => {
+      const tenaz = new Tenaz({ pool: database.pool, tenant: "chaos", logger: silentLogger });
+      const { workflows } = createWorkloads({ mockUrl: mock.url });
+      const sleepy = workflows.find((w) => w.name === "chaos.sleepy") as Workflow<SleepyInput, unknown>;
+      void tenaz.worker({ queue: "chaos", workflows, pollMs: 50 }).run();
+      const run = await tenaz.start(sleepy, { value: 5, napMs: 150 }, { queue: "chaos" });
+      await run.result({ timeoutMs: 20_000 });
+      await tenaz.close();
+
+      expect((await checkInvariants({ db: database.pool, deliveries: [], applied: new Map() })).violations).toEqual([]);
+      await database.pool.query("update tenaz.steps set completed_at = wake_at - interval '10 ms' where run_id = $1 and kind = 'sleep'", [run.id]);
+      const report = await checkInvariants({ db: database.pool, deliveries: [], applied: new Map() });
+      expect(report.violations).toEqual([expect.objectContaining({ invariant: "I9", runId: run.id })]);
     });
   });
 

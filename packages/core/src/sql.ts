@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 export type SqlName =
   | "checkpoint"
   | "claim"
+  | "complete_wait"
   | "ensure_tenant"
   | "find_run_by_key"
   | "finish_run"
@@ -16,6 +17,7 @@ export type SqlName =
   | "record_history"
   | "release_run"
   | "start_run"
+  | "start_wait"
   | "suspend_run"
   | "tx_guard";
 

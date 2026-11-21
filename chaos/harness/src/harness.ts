@@ -4,9 +4,11 @@ import {
   CHAOS_SCHEMA_SQL,
   createWorkloads,
   randomFrom,
+  sleepyWorkflow,
   startRecordingMock,
   transferWorkflow,
   type LinearInput,
+  type SleepyInput,
   type TransferInput,
 } from "@tenaz/chaos-workloads";
 import { migrate } from "@tenaz/migrations";
@@ -119,11 +121,16 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
       leaseMs: settings.leaseMs,
       kinds: settings.faults,
     });
-    // 60% linear runs (ctx.step against the mock), 40% bank transfers (ctx.tx).
+    // 50% linear runs (ctx.step against the mock), 30% bank transfers (ctx.tx), 20% sleeps.
     const runPlan = Array.from({ length: settings.runs }, (_, i) => {
       const atMs = Math.round(random.next() * settings.durationMs * 0.7);
       const idempotencyKey = `chaos:${settings.seed}:${i}`;
-      if (random.next() < 0.4) {
+      const kind = random.next();
+      if (kind < 0.2) {
+        const input: SleepyInput = { value: random.int(1, 1_000), napMs: random.int(100, 1_500) };
+        return { atMs, start: () => tenaz.start(sleepyWorkflow, input, { queue: QUEUE, idempotencyKey }) };
+      }
+      if (kind < 0.5) {
         const from = random.int(1, ACCOUNTS);
         const to = 1 + ((from + random.int(0, ACCOUNTS - 2)) % ACCOUNTS);
         const input: TransferInput = { from, to, amount: random.int(1, 50) };

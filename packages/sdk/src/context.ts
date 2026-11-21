@@ -1,19 +1,24 @@
 import {
   canConnect,
   checkpoint,
+  completeWait,
   decode,
+  parseDuration,
   recordAttempt,
   runTransactionalStep,
   SerializationError,
   serializeError,
+  startWait,
   suspendRun,
   type AttemptRecord,
+  type Duration,
   type Queryable,
   type SerializedError,
   type StepKind,
   type StepRecord,
   type SuspendParams,
   type TxClient,
+  type WaitKind,
 } from "@tenaz/core";
 import {
   EngineUnavailableError,
@@ -53,6 +58,22 @@ export interface WorkflowContext {
    * locked until commit. Failed attempts are rolled back and retried as `options` says.
    */
   tx<T>(name: string, fn: (sql: TxClient, info: StepInfo) => T | Promise<T>, options?: StepOptions): Promise<Awaited<T>>;
+  /**
+   * A durable timer (design 3.7). The run gives up its lease while it sleeps and is woken by the database,
+   * never before the time, possibly a little after. Takes ms or text like "30s", "2h".
+   */
+  sleep(name: string, duration: Duration): Promise<void>;
+  /** Sleeps until a point in time. A time already past returns at once. */
+  sleepUntil(name: string, at: Date): Promise<void>;
+}
+
+interface BlockedWait {
+  readonly seq: number;
+  readonly kind: WaitKind;
+  readonly wakeAt: Date | null;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
 }
 
 export type ContextProblem =
@@ -93,6 +114,14 @@ export class RunContext implements WorkflowContext {
   readonly #internal = new AbortController();
   #nextSeq = 1;
   #problem: ContextProblem | undefined;
+  /** ctx operations in progress. The run only gives up its lease when none are and something is waiting. */
+  #active = 0;
+  readonly #waiting = new Set<BlockedWait>();
+  #checkScheduled = false;
+  #suspending = false;
+  #closed = false;
+  /** Database clock minus local clock, to set local timers for database wake times. */
+  #clockOffsetMs = 0;
 
   constructor(options: RunContextOptions) {
     this.runId = options.runId;
@@ -178,6 +207,16 @@ export class RunContext implements WorkflowContext {
     options: StepOptions | undefined,
     attemptOnce: (attempt: number) => Promise<{ ok: true; encodedOutput: unknown } | { ok: false; error: unknown }>,
   ): Promise<T> {
+    return this.#tracked(() => this.#attemptLoop<T>(seq, name, kind, options, attemptOnce));
+  }
+
+  async #attemptLoop<T>(
+    seq: number,
+    name: string,
+    kind: "step" | "tx",
+    options: StepOptions | undefined,
+    attemptOnce: (attempt: number) => Promise<{ ok: true; encodedOutput: unknown } | { ok: false; error: unknown }>,
+  ): Promise<T> {
     const policy = resolveRetryPolicy(options);
     this.#throwIfStopped();
     const previous = this.#attempts.get(seq);
@@ -198,6 +237,137 @@ export class RunContext implements WorkflowContext {
       if (delay > this.#longRetryDelayMs) await this.#suspend({ status: "sleeping", delayMs: delay, reason: "retry" });
       await sleep(delay, this.signal);
     }
+  }
+
+  async sleep(name: string, duration: Duration): Promise<void> {
+    await this.#sleep(name, { delayMs: parseDuration(duration) });
+  }
+
+  async sleepUntil(name: string, at: Date): Promise<void> {
+    if (!(at instanceof Date) || Number.isNaN(at.getTime())) throw new TypeError("sleepUntil needs a valid Date");
+    await this.#sleep(name, { wakeAt: at });
+  }
+
+  /** A durable timer (design 3.7): a pending step with its wake time, completed once that time has passed. */
+  async #sleep(name: string, timing: { delayMs: number } | { wakeAt: Date }): Promise<void> {
+    requireStepName(name);
+    const seq = this.#nextSeq++;
+    const saved = this.#replayed(seq, name, "sleep");
+    if (saved?.status === "completed") return;
+    this.#throwIfStopped();
+
+    const pending = await this.#tracked(async () => {
+      let wakeAt: Date | null;
+      let due: boolean;
+      if (saved) {
+        wakeAt = saved.wakeAt; // saved on the first execution, so replay never extends the sleep
+        due = true;
+      } else {
+        const started = await this.#engine(() => startWait(this.#db, { ...this.#lease(), seq, name, kind: "sleep", ...timing }));
+        if (!started) this.#leaseLost("wait rejected");
+        this.#clockOffsetMs = started.dbNow.getTime() - Date.now();
+        wakeAt = started.wakeAt;
+        due = started.due;
+      }
+      if (due && (await this.#completeSleep(seq))) return null;
+      return { wakeAt };
+    });
+    if (pending) await this.#block({ seq, kind: "sleep", wakeAt: pending.wakeAt });
+  }
+
+  async #completeSleep(seq: number): Promise<boolean> {
+    const result = await this.#engine(() =>
+      completeWait(this.#db, { ...this.#lease(), seq, output: undefined, onlyIfDue: true }),
+    );
+    if (result.status === "lease_lost") this.#leaseLost("wait completion rejected");
+    this.#clockOffsetMs = result.dbNow.getTime() - Date.now();
+    return result.status === "completed";
+  }
+
+  /** Counts an operation as in flight, and looks for a chance to suspend once nothing is. */
+  async #tracked<R>(work: () => Promise<R>): Promise<R> {
+    this.#active++;
+    try {
+      return await work();
+    } finally {
+      this.#active--;
+      if (this.#active === 0 && this.#waiting.size > 0) this.#scheduleCheck();
+    }
+  }
+
+  /** Parks a branch on a wait. It resolves in place (a sleep's timer), or rejects when the run suspends. */
+  #block(spec: { seq: number; kind: WaitKind; wakeAt: Date | null }): Promise<unknown> {
+    this.#throwIfStopped();
+    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    promise.catch(() => {}); // a branch the workflow abandoned must not raise an unhandled rejection
+    const wait: BlockedWait = { ...spec, resolve, reject };
+    this.#waiting.add(wait);
+    if (spec.kind === "sleep" && spec.wakeAt) this.#armTimer(wait, spec.wakeAt);
+    if (this.#active === 0) this.#scheduleCheck();
+    return promise;
+  }
+
+  /** While other branches keep the run busy, a sleep completes in place when its time comes. */
+  #armTimer(wait: BlockedWait, wakeAt: Date): void {
+    const delay = Math.max(0, wakeAt.getTime() - (Date.now() + this.#clockOffsetMs)) + 5;
+    wait.timer = setTimeout(() => void this.#fireTimer(wait, wakeAt), delay);
+  }
+
+  async #fireTimer(wait: BlockedWait, wakeAt: Date): Promise<void> {
+    if (this.#problem || this.#closed || this.#suspending || !this.#waiting.has(wait)) return;
+    let completed: boolean;
+    try {
+      completed = await this.#tracked(() => this.#completeSleep(wait.seq));
+    } catch (error) {
+      this.#waiting.delete(wait);
+      wait.reject(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    if (completed) {
+      this.#waiting.delete(wait);
+      wait.resolve(undefined);
+    } else {
+      this.#armTimer(wait, wakeAt);
+    }
+  }
+
+  /**
+   * Runs after the current microtasks, so branches that just got a result have had the chance to start their
+   * next operation. Only when every branch is blocked does the run give up its lease.
+   */
+  #scheduleCheck(): void {
+    if (this.#checkScheduled) return;
+    this.#checkScheduled = true;
+    setImmediate(() => {
+      this.#checkScheduled = false;
+      void this.#suspendIfBlocked();
+    });
+  }
+
+  async #suspendIfBlocked(): Promise<void> {
+    if (this.#problem || this.#closed || this.#suspending || this.#active > 0 || this.#waiting.size === 0) return;
+    this.#suspending = true;
+    const waits = [...this.#waiting];
+    for (const wait of waits) clearTimeout(wait.timer);
+    const times = waits.map((w) => w.wakeAt).filter((t): t is Date => t !== null);
+    const wakeAt = times.length > 0 ? new Date(Math.min(...times.map((t) => t.getTime()))) : null;
+    const status = waits.every((w) => w.kind === "sleep") ? "sleeping" : "waiting";
+    const reason = [...new Set(waits.map((w) => w.kind))].join(",");
+    let failure: Error;
+    try {
+      await this.#suspend({ status, wakeAt, reason });
+      failure = new Error("suspended");
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+    this.#waiting.clear();
+    for (const wait of waits) wait.reject(failure);
+  }
+
+  /** The workflow has returned or thrown: stop timers and never suspend after this. */
+  close(): void {
+    this.#closed = true;
+    for (const wait of this.#waiting) clearTimeout(wait.timer);
   }
 
   /** Called when the workflow returns: saved steps it never reached mean the code took another path. */

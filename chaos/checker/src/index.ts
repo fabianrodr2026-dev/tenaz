@@ -3,7 +3,7 @@ import { decode, type Queryable } from "@tenaz/core";
 import { inspect, isDeepStrictEqual } from "node:util";
 
 /** The invariants from design section 4.1 that apply to the workloads checked so far. */
-export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6";
+export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6" | "I9";
 
 export interface Violation {
   readonly invariant: Invariant;
@@ -64,8 +64,11 @@ interface StepRow {
   run_id: string;
   seq: number;
   name: string;
+  kind: string;
   status: string;
   output: unknown;
+  wake_at: Date | null;
+  completed_at: Date | null;
 }
 
 /** Reads the whole database and the mock's log after the faults stop, and lists every broken invariant. */
@@ -81,7 +84,11 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
        order by run_id, id`,
     )
   ).rows;
-  const steps = (await db.query<StepRow>("select run_id, seq, name, status, output from tenaz.steps order by run_id, seq")).rows;
+  const steps = (
+    await db.query<StepRow>(
+      "select run_id, seq, name, kind, status, output, wake_at, completed_at from tenaz.steps order by run_id, seq",
+    )
+  ).rows;
 
   const violations: Violation[] = [];
   const workflowOf = new Map(runs.map((r) => [r.id, r.workflow_name]));
@@ -111,7 +118,8 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
   }
 
   const eventsByRun = groupBy(events, (e) => e.run_id);
-  const stepKeys = new Set(steps.map((s) => `${s.run_id}:${s.seq}`));
+  // Pending steps (a sleep or wait the run never finished, e.g. it was cancelled) have no save event yet.
+  const stepKeys = new Set(steps.filter((s) => s.status !== "pending").map((s) => `${s.run_id}:${s.seq}`));
   const savedEvents = new Set<string>();
   for (const [runId, runEvents] of eventsByRun) {
     let token: string | null = null;
@@ -139,6 +147,17 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
   for (const key of stepKeys) {
     if (!savedEvents.has(key)) {
       violations.push({ invariant: "I2", runId: key.slice(0, key.lastIndexOf(":")), detail: `checkpoint ${key} has no history event` });
+    }
+  }
+
+  for (const step of steps) {
+    if (step.kind !== "sleep" || step.status !== "completed" || !step.wake_at || !step.completed_at) continue;
+    if (step.completed_at < step.wake_at) {
+      violations.push({
+        invariant: "I9",
+        runId: step.run_id,
+        detail: `sleep ${step.seq} completed at ${step.completed_at.toISOString()}, before its wake time ${step.wake_at.toISOString()}`,
+      });
     }
   }
 

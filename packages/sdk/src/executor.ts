@@ -80,6 +80,8 @@ export async function executeRun(claimed: ClaimedRun, deps: ExecutorDeps, signal
     result = { ok: true, value };
   } catch (error) {
     result = { ok: false, error };
+  } finally {
+    ctx.close();
   }
 
   const problem = ctx.problem;
