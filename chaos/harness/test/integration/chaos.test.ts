@@ -41,6 +41,7 @@ describe("runChaos", () => {
     expect(report.faults.filter((f) => f.kind === "pause").length).toBeGreaterThan(0);
     expect(report.check.stats.claims).toBeGreaterThan(40);
     expect(report.check.stats.accepted).toBe(40);
+    expect(report.check.stats.transfers).toBeGreaterThan(0);
     expect(report.unexpectedExits).toEqual([]);
   });
 

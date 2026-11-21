@@ -1,7 +1,9 @@
 import {
+  canConnect,
   checkpoint,
   decode,
   recordAttempt,
+  runTransactionalStep,
   SerializationError,
   serializeError,
   suspendRun,
@@ -11,6 +13,7 @@ import {
   type StepKind,
   type StepRecord,
   type SuspendParams,
+  type TxClient,
 } from "@tenaz/core";
 import {
   EngineUnavailableError,
@@ -44,6 +47,12 @@ export interface WorkflowContext {
    * Failed attempts are retried as `options` says; the last failure is thrown as a StepError.
    */
   step<T>(name: string, fn: (info: StepInfo) => T | Promise<T>, options?: StepOptions): Promise<Awaited<T>>;
+  /**
+   * Runs `fn` inside a database transaction together with its checkpoint (design 3.5): exactly-once.
+   * Use the given `sql` handle for every statement that must happen once. Keep it short: the run row stays
+   * locked until commit. Failed attempts are rolled back and retried as `options` says.
+   */
+  tx<T>(name: string, fn: (sql: TxClient, info: StepInfo) => T | Promise<T>, options?: StepOptions): Promise<Awaited<T>>;
 }
 
 export type ContextProblem =
@@ -112,13 +121,7 @@ export class RunContext implements WorkflowContext {
       throw new StepError(name, seq, saved.error ?? { name: "Error", message: "The step failed" });
     }
 
-    const policy = resolveRetryPolicy(options);
-    this.#throwIfStopped();
-    const previous = this.#attempts.get(seq);
-    // A worker died after recording the last allowed attempt but before saving the failure.
-    if (previous && previous.attempts >= policy.maxAttempts) return this.#saveFailure(seq, name, previous.lastError);
-
-    for (let attempt = (previous?.attempts ?? 0) + 1; ; attempt++) {
+    return this.#execute<Awaited<T>>(seq, name, "step", options, async (attempt) => {
       let output: Awaited<T>;
       try {
         output = await untilAborted(
@@ -126,30 +129,74 @@ export class RunContext implements WorkflowContext {
           this.signal,
         );
       } catch (error) {
-        this.#throwIfStopped();
-        const failure = serializeError(error);
-        await this.#recordAttempt(seq, failure);
-        if (error instanceof NonRetryableError || attempt >= policy.maxAttempts) return this.#saveFailure(seq, name, failure);
-        const delay = backoffDelay(policy, attempt);
-        if (delay > this.#longRetryDelayMs) await this.#suspend({ status: "sleeping", delayMs: delay, reason: "retry" });
-        await sleep(delay, this.signal);
-        continue;
+        return { ok: false, error };
       }
       this.#throwIfStopped();
-
-      let written;
       try {
-        written = await this.#engine(() =>
+        const written = await this.#engine(() =>
           checkpoint(this.#db, { ...this.#lease(), seq, name, kind: "step", status: "completed", output }),
         );
+        if (!written) this.#leaseLost("checkpoint rejected");
+        return { ok: true, encodedOutput: written.encodedOutput };
       } catch (error) {
-        if (!(error instanceof SerializationError)) throw error;
-        const failure = serializeError(error);
-        await this.#recordAttempt(seq, failure);
-        return this.#saveFailure(seq, name, failure);
+        if (error instanceof SerializationError) return { ok: false, error };
+        throw error;
       }
-      if (!written) this.#leaseLost("checkpoint rejected");
-      return decode(written.encodedOutput) as Awaited<T>;
+    });
+  }
+
+  async tx<T>(name: string, fn: (sql: TxClient, info: StepInfo) => T | Promise<T>, options?: StepOptions): Promise<Awaited<T>> {
+    requireStepName(name);
+    const seq = this.#nextSeq++;
+    const saved = this.#replayed(seq, name, "tx");
+    if (saved?.status === "completed") return decode(saved.encodedOutput) as Awaited<T>;
+    if (saved?.status === "failed") {
+      throw new StepError(name, seq, saved.error ?? { name: "Error", message: "The step failed" });
+    }
+    const db = this.#db;
+    if (!canConnect(db)) throw new TypeError("ctx.tx needs a pg pool that can hand out a connection");
+
+    return this.#execute<Awaited<T>>(seq, name, "tx", options, async (attempt) => {
+      const info = { idempotencyKey: `${this.runId}:${seq}`, attempt, signal: this.signal };
+      const outcome = await this.#engine(() =>
+        runTransactionalStep(db, { ...this.#lease(), seq, name }, (sql) => fn(sql, info)),
+      );
+      if (outcome.kind === "lease_lost") this.#leaseLost("transaction guard rejected");
+      if (outcome.kind === "failed") return { ok: false, error: outcome.error };
+      return { ok: true, encodedOutput: outcome.encodedOutput };
+    });
+  }
+
+  /**
+   * The attempt loop shared by step and tx (design 3.8): count attempts across replays, record each failure,
+   * wait with backoff (in memory, or asleep in the database for long delays), and save the final failure.
+   */
+  async #execute<T>(
+    seq: number,
+    name: string,
+    kind: "step" | "tx",
+    options: StepOptions | undefined,
+    attemptOnce: (attempt: number) => Promise<{ ok: true; encodedOutput: unknown } | { ok: false; error: unknown }>,
+  ): Promise<T> {
+    const policy = resolveRetryPolicy(options);
+    this.#throwIfStopped();
+    const previous = this.#attempts.get(seq);
+    // A worker died after recording the last allowed attempt but before saving the failure.
+    if (previous && previous.attempts >= policy.maxAttempts) return this.#saveFailure(seq, name, kind, previous.lastError);
+
+    for (let attempt = (previous?.attempts ?? 0) + 1; ; attempt++) {
+      this.#throwIfStopped();
+      const result = await attemptOnce(attempt);
+      if (result.ok) return decode(result.encodedOutput) as T;
+
+      this.#throwIfStopped();
+      const failure = serializeError(result.error);
+      await this.#recordAttempt(seq, failure);
+      const permanent = result.error instanceof NonRetryableError || result.error instanceof SerializationError;
+      if (permanent || attempt >= policy.maxAttempts) return this.#saveFailure(seq, name, kind, failure);
+      const delay = backoffDelay(policy, attempt);
+      if (delay > this.#longRetryDelayMs) await this.#suspend({ status: "sleeping", delayMs: delay, reason: "retry" });
+      await sleep(delay, this.signal);
     }
   }
 
@@ -168,9 +215,9 @@ export class RunContext implements WorkflowContext {
     if (attempt === null) this.#leaseLost("attempt rejected");
   }
 
-  async #saveFailure(seq: number, name: string, failure: SerializedError): Promise<never> {
+  async #saveFailure(seq: number, name: string, kind: StepKind, failure: SerializedError): Promise<never> {
     const written = await this.#engine(() =>
-      checkpoint(this.#db, { ...this.#lease(), seq, name, kind: "step", status: "failed", error: failure }),
+      checkpoint(this.#db, { ...this.#lease(), seq, name, kind, status: "failed", error: failure }),
     );
     if (!written) this.#leaseLost("checkpoint rejected");
     throw new StepError(name, seq, failure);

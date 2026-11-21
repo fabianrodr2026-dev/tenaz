@@ -1,9 +1,9 @@
-import { expectedOutput, type Delivery } from "@tenaz/chaos-workloads";
+import { ACCOUNTS, expectedOutput, INITIAL_BALANCE, type Delivery } from "@tenaz/chaos-workloads";
 import { decode, type Queryable } from "@tenaz/core";
 import { inspect, isDeepStrictEqual } from "node:util";
 
 /** The invariants from design section 4.1 that apply to the workloads checked so far. */
-export type Invariant = "I1" | "I2" | "I3" | "I4" | "I6";
+export type Invariant = "I1" | "I2" | "I3" | "I4" | "I5" | "I6";
 
 export interface Violation {
   readonly invariant: Invariant;
@@ -22,6 +22,8 @@ export interface CheckStats {
   readonly leaseLost: number;
   readonly deliveries: number;
   readonly duplicateDeliveries: number;
+  /** Transfers applied in the chaos bank (I5). */
+  readonly transfers: number;
 }
 
 export interface CheckReport {
@@ -160,6 +162,8 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
     }
   }
 
+  const transfers = await checkTransfers(db, runs, violations);
+
   const byStatus: Record<string, number> = {};
   for (const run of runs) byStatus[run.status] = (byStatus[run.status] ?? 0) + 1;
 
@@ -176,8 +180,41 @@ export async function checkInvariants(input: CheckInput): Promise<CheckReport> {
       leaseLost: events.filter((e) => e.type === "lease_lost").length,
       deliveries: input.deliveries.length,
       duplicateDeliveries: input.deliveries.filter((d) => d.duplicate).length,
+      transfers,
     },
   };
+}
+
+/** I5: the bank's total never changes, and each succeeded transfer was applied exactly once (others never). */
+async function checkTransfers(db: Queryable, runs: readonly RunRow[], violations: Violation[]): Promise<number> {
+  const exists = await db.query<{ ok: boolean }>("select to_regclass('chaos.transfer_log') is not null as ok");
+  if (!exists.rows[0]?.ok) return 0;
+
+  const total = await db.query<{ total: string }>("select coalesce(sum(balance), 0)::text as total from chaos.accounts");
+  const expectedTotal = ACCOUNTS * INITIAL_BALANCE;
+  if (Number(total.rows[0]?.total) !== expectedTotal) {
+    violations.push({ invariant: "I5", detail: `total balance is ${total.rows[0]?.total ?? "?"}, expected ${expectedTotal}` });
+  }
+
+  const log = await db.query<{ run_id: string; n: number }>("select run_id, count(*)::int as n from chaos.transfer_log group by run_id");
+  const applied = new Map(log.rows.map((r) => [r.run_id, r.n]));
+  for (const run of runs) {
+    if (run.workflow_name !== "chaos.transfer") continue;
+    const times = applied.get(run.id) ?? 0;
+    applied.delete(run.id);
+    const expected = run.status === "succeeded" ? 1 : 0;
+    if (times !== expected) {
+      violations.push({
+        invariant: "I5",
+        runId: run.id,
+        detail: `the transfer was applied ${times} times; a ${run.status} run applies it ${expected} times`,
+      });
+    }
+  }
+  for (const [runId, times] of applied) {
+    violations.push({ invariant: "I5", runId, detail: `${times} transfers were applied for a run that does not exist` });
+  }
+  return log.rows.reduce((sum, r) => sum + r.n, 0);
 }
 
 function groupBy<T>(items: readonly T[], key: (item: T) => string): Map<string, T[]> {

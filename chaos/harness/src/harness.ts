@@ -1,5 +1,14 @@
 import { checkInvariants, type CheckReport } from "@tenaz/chaos-checker";
-import { createWorkloads, randomFrom, startRecordingMock, type LinearInput } from "@tenaz/chaos-workloads";
+import {
+  ACCOUNTS,
+  CHAOS_SCHEMA_SQL,
+  createWorkloads,
+  randomFrom,
+  startRecordingMock,
+  transferWorkflow,
+  type LinearInput,
+  type TransferInput,
+} from "@tenaz/chaos-workloads";
 import { migrate } from "@tenaz/migrations";
 import { Tenaz, type Workflow } from "@tenaz/sdk";
 import { createDatabase, databaseUrl, dropDatabase, repoMigrationsDir, uniqueDatabaseName } from "@tenaz/testkit/databases";
@@ -81,6 +90,7 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
     await migrator.connect();
     try {
       await migrate(migrator, { dir: repoMigrationsDir });
+      await migrator.query(CHAOS_SCHEMA_SQL);
     } finally {
       await migrator.end();
     }
@@ -109,11 +119,19 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
       leaseMs: settings.leaseMs,
       kinds: settings.faults,
     });
-    const runPlan = Array.from({ length: settings.runs }, (_, i) => ({
-      atMs: Math.round(random.next() * settings.durationMs * 0.7),
-      key: `chaos:${settings.seed}:${i}`,
-      input: { steps: random.int(2, 6), seed: random.int(1, 1_000_000) } satisfies LinearInput,
-    })).sort((a, b) => a.atMs - b.atMs);
+    // 60% linear runs (ctx.step against the mock), 40% bank transfers (ctx.tx).
+    const runPlan = Array.from({ length: settings.runs }, (_, i) => {
+      const atMs = Math.round(random.next() * settings.durationMs * 0.7);
+      const idempotencyKey = `chaos:${settings.seed}:${i}`;
+      if (random.next() < 0.4) {
+        const from = random.int(1, ACCOUNTS);
+        const to = 1 + ((from + random.int(0, ACCOUNTS - 2)) % ACCOUNTS);
+        const input: TransferInput = { from, to, amount: random.int(1, 50) };
+        return { atMs, start: () => tenaz.start(transferWorkflow, input, { queue: QUEUE, idempotencyKey }) };
+      }
+      const input: LinearInput = { steps: random.int(2, 6), seed: random.int(1, 1_000_000) };
+      return { atMs, start: () => tenaz.start(linear, input, { queue: QUEUE, idempotencyKey }) };
+    }).sort((a, b) => a.atMs - b.atMs);
 
     const t0 = Date.now();
     const at = async (ms: number) => {
@@ -125,7 +143,7 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
     const starting = (async () => {
       for (const run of runPlan) {
         await at(run.atMs);
-        const handle = await retry(() => tenaz.start(linear, run.input, { queue: QUEUE, idempotencyKey: run.key }));
+        const handle = await retry(run.start);
         accepted.push(handle.id);
       }
     })();

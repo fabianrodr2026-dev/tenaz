@@ -16,7 +16,8 @@ export type SqlName =
   | "record_history"
   | "release_run"
   | "start_run"
-  | "suspend_run";
+  | "suspend_run"
+  | "tx_guard";
 
 const cache = new Map<SqlName, string>();
 
