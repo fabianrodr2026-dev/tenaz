@@ -125,6 +125,26 @@ export class WaitTimeoutError extends TenazError {
   }
 }
 
+/**
+ * A child run started with ctx.child failed or was cancelled. Thrown in the parent, which can catch it.
+ * `failure` is the child's own error; replay throws the same one again.
+ */
+export class ChildFailedError extends TenazError {
+  override name = "ChildFailedError";
+  readonly stepName: string;
+  readonly seq: number;
+  readonly failure: SerializedError;
+  readonly code: string | undefined;
+
+  constructor(stepName: string, seq: number, failure: SerializedError) {
+    super(`Child "${stepName}" failed: ${failure.message}`);
+    this.stepName = stepName;
+    this.seq = seq;
+    this.failure = failure;
+    this.code = failure.code;
+  }
+}
+
 /** Tenaz's own database calls failed. The run is left for the reaper to recover; it is not failed. */
 export class EngineUnavailableError extends TenazError {
   override name = "EngineUnavailableError";

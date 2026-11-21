@@ -1,6 +1,7 @@
 import {
   canConnect,
   checkpoint,
+  checkChild,
   completeWait,
   consumeSignal,
   decode,
@@ -9,6 +10,7 @@ import {
   runTransactionalStep,
   SerializationError,
   serializeError,
+  startChild,
   startWait,
   suspendRun,
   suspendWaiting,
@@ -23,6 +25,7 @@ import {
   type WaitKind,
 } from "@tenaz/core";
 import {
+  ChildFailedError,
   EngineUnavailableError,
   LeaseLostError,
   NonDeterminismError,
@@ -31,6 +34,7 @@ import {
   StepError,
 } from "./errors.ts";
 import { backoffDelay, resolveRetryPolicy, type RetryOptions } from "./retry.ts";
+import type { Workflow } from "./workflow.ts";
 
 export interface StepInfo {
   /** `<runId>:<seq>`. The same on every attempt and replay; send it to services that deduplicate. */
@@ -73,6 +77,19 @@ export interface WorkflowContext {
    * the deadline passes first. The run gives up its lease while it waits.
    */
   waitForEvent<T = unknown>(name: string, options?: WaitForEventOptions): Promise<T | null>;
+  /**
+   * Starts a child run and waits for its result (design 3.7). The child gets the idempotency key
+   * `<runId>:<seq>`, so a replay never starts it twice. Throws ChildFailedError if the child fails.
+   */
+  child<I, O>(name: string, workflow: Workflow<I, O>, input: I, options?: ChildOptions): Promise<O>;
+  /** Starts another run without waiting for it, exactly once, and returns its id. */
+  start<I, O>(name: string, workflow: Workflow<I, O>, input: I, options?: ChildOptions): Promise<string>;
+}
+
+export interface ChildOptions {
+  /** Defaults to the parent's queue. */
+  readonly queue?: string;
+  readonly priority?: number;
 }
 
 export interface WaitForEventOptions {
@@ -88,6 +105,9 @@ interface BlockedWait {
   readonly wakeAt: Date | null;
   /** For signal waits: the signal name. */
   readonly signal?: string;
+  /** For child waits: the child's idempotency key and the step name. */
+  readonly childKey?: string;
+  readonly stepName?: string;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
   timer?: NodeJS.Timeout;
@@ -313,7 +333,7 @@ export class RunContext implements WorkflowContext {
   }
 
   /** Parks a branch on a wait. It resolves in place (a timer, a signal), or rejects when the run suspends. */
-  #block(spec: { seq: number; kind: WaitKind; wakeAt: Date | null; signal?: string }): Promise<unknown> {
+  #block(spec: Omit<BlockedWait, "resolve" | "reject" | "timer">): Promise<unknown> {
     this.#throwIfStopped();
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     promise.catch(() => {}); // a branch the workflow abandoned must not raise an unhandled rejection
@@ -353,6 +373,7 @@ export class RunContext implements WorkflowContext {
   async #finishWait(wait: BlockedWait): Promise<{ done: true; value: unknown } | { done: false }> {
     if (wait.kind === "sleep") return (await this.#completeSleep(wait.seq)) ? { done: true, value: undefined } : { done: false };
     if (wait.kind === "wait" && wait.signal !== undefined) return this.#consume(wait.seq, wait.signal);
+    if (wait.kind === "child" && wait.childKey !== undefined) return this.#checkChild(wait.seq, wait.childKey, wait.stepName ?? "");
     return { done: false };
   }
 
@@ -379,23 +400,24 @@ export class RunContext implements WorkflowContext {
     const status = waits.every((w) => w.kind === "sleep") ? "sleeping" : "waiting";
     const reason = [...new Set(waits.map((w) => w.kind))].join(",");
     const signalNames = [...new Set(waits.flatMap((w) => (w.signal === undefined ? [] : [w.signal])))];
+    const childKeys = waits.flatMap((w) => (w.childKey === undefined ? [] : [w.childKey]));
 
     let failure: Error;
     try {
-      if (signalNames.length === 0) {
+      if (signalNames.length === 0 && childKeys.length === 0) {
         await this.#suspend({ status, wakeAt, reason });
       } else {
         const db = this.#db;
-        if (!canConnect(db)) throw new TypeError("Waiting for signals needs a pg pool that can hand out a connection");
+        if (!canConnect(db)) throw new TypeError("Waiting for signals or children needs a pg pool that can hand out a connection");
         const outcome = await this.#engine(() =>
-          suspendWaiting(db, { ...this.#lease(), status, wakeAt, signalNames, reason }),
+          suspendWaiting(db, { ...this.#lease(), status, wakeAt, signalNames, childKeys, reason }),
         );
         if (outcome === "lease_lost") this.#leaseLost("suspend rejected");
         if (outcome === "retry") {
-          // A signal arrived before the run could suspend: hand it out and look again.
+          // A signal arrived or a child finished before the run could suspend: deliver it and look again.
           this.#suspending = false;
           for (const wait of waits) this.#armTimer(wait);
-          await Promise.all(waits.filter((w) => w.signal !== undefined).map((w) => this.#tryFinish(w, false)));
+          await Promise.all(waits.filter((w) => w.signal !== undefined || w.childKey !== undefined).map((w) => this.#tryFinish(w, false)));
           if (this.#active === 0 && this.#waiting.size > 0) this.#scheduleCheck();
           return;
         }
@@ -443,6 +465,82 @@ export class RunContext implements WorkflowContext {
     });
     if (pending.done) return pending.value as T | null;
     return (await this.#block({ seq, kind: "wait", wakeAt: pending.wakeAt, signal: name })) as T | null;
+  }
+
+  async child<I, O>(name: string, workflow: Workflow<I, O>, input: I, options: ChildOptions = {}): Promise<O> {
+    requireStepName(name);
+    const seq = this.#nextSeq++;
+    const saved = this.#replayed(seq, name, "child");
+    if (saved?.status === "completed") return decode(saved.encodedOutput) as O;
+    if (saved?.status === "failed") {
+      throw new ChildFailedError(name, seq, saved.error ?? { name: "Error", message: "The child failed" });
+    }
+    const db = this.#db;
+    if (!canConnect(db)) throw new TypeError("ctx.child needs a pg pool that can hand out a connection");
+    this.#throwIfStopped();
+
+    const childKey = `${this.runId}:${seq}`;
+    const outcome = await this.#tracked(async () => {
+      if (!saved) {
+        const started = await this.#engine(() =>
+          startChild(db, {
+            ...this.#lease(),
+            seq,
+            name,
+            idempotencyKey: childKey,
+            workflowName: workflow.name,
+            workflowVersion: workflow.version,
+            input,
+            queue: options.queue ?? null,
+            priority: options.priority ?? 0,
+            mode: "wait",
+          }),
+        );
+        if (started.status === "lease_lost") this.#leaseLost("child start rejected");
+      }
+      return this.#checkChild(seq, childKey, name);
+    });
+    if (outcome.done) return outcome.value as O;
+    return (await this.#block({ seq, kind: "child", wakeAt: null, childKey, stepName: name })) as O;
+  }
+
+  async start<I, O>(name: string, workflow: Workflow<I, O>, input: I, options: ChildOptions = {}): Promise<string> {
+    requireStepName(name);
+    const seq = this.#nextSeq++;
+    const saved = this.#replayed(seq, name, "step");
+    if (saved?.status === "completed") return decode(saved.encodedOutput) as string;
+    const db = this.#db;
+    if (!canConnect(db)) throw new TypeError("ctx.start needs a pg pool that can hand out a connection");
+    this.#throwIfStopped();
+    return this.#tracked(async () => {
+      const started = await this.#engine(() =>
+        startChild(db, {
+          ...this.#lease(),
+          seq,
+          name,
+          idempotencyKey: `${this.runId}:${seq}`,
+          workflowName: workflow.name,
+          workflowVersion: workflow.version,
+          input,
+          queue: options.queue ?? null,
+          priority: options.priority ?? 0,
+          mode: "detach",
+        }),
+      );
+      if (started.status === "lease_lost") this.#leaseLost("run start rejected");
+      return started.childRunId;
+    });
+  }
+
+  /** Under the parent's lock: the child's result if it has finished. Throws ChildFailedError if it failed. */
+  async #checkChild(seq: number, childKey: string, name: string): Promise<{ done: true; value: unknown } | { done: false }> {
+    const db = this.#db;
+    if (!canConnect(db)) throw new TypeError("ctx.child needs a pg pool that can hand out a connection");
+    const result = await this.#engine(() => checkChild(db, { ...this.#lease(), seq, idempotencyKey: childKey }));
+    if (result.status === "lease_lost") this.#leaseLost("child check rejected");
+    if (result.status === "succeeded") return { done: true, value: decode(result.encodedOutput) };
+    if (result.status === "failed") throw new ChildFailedError(name, seq, result.error);
+    return { done: false };
   }
 
   /** Takes the oldest unconsumed signal for a wait step, or its timeout. */

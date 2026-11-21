@@ -36,7 +36,9 @@ describe("runChaos", () => {
     expect(report.check.violations).toEqual([]);
     expect(report.settled).toBe(true);
     expect(report.check.ok).toBe(true);
-    expect(report.check.stats.byStatus).toEqual({ succeeded: 40 });
+    // Parents start children, so there are more runs than the 40 the harness started; all must succeed.
+    expect(report.check.stats.byStatus).toEqual({ succeeded: report.check.stats.runs });
+    expect(report.check.stats.runs).toBeGreaterThanOrEqual(40);
     expect(report.faults.filter((f) => f.kind === "kill").length).toBeGreaterThan(0);
     expect(report.faults.filter((f) => f.kind === "pause").length).toBeGreaterThan(0);
     expect(report.check.stats.claims).toBeGreaterThan(40);
@@ -56,7 +58,8 @@ describe("runChaos", () => {
     expect(report.check.violations).toEqual([]);
     expect(report.settled).toBe(true);
     expect(report.faults.filter((f) => f.kind === "restart-postgres" && !f.skipped).length).toBeGreaterThan(0);
-    expect(report.check.stats).toMatchObject({ accepted: 20, runs: 20 });
+    expect(report.check.stats.accepted).toBe(20);
+    expect(report.check.stats.byStatus).toEqual({ succeeded: report.check.stats.runs });
     expect(report.unexpectedExits).toEqual([]);
   });
 });

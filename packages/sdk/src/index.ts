@@ -6,8 +6,9 @@ export {
   type TenazOptions,
   type WaitOptions,
 } from "./client.ts";
-export { RunContext, type StepInfo, type StepOptions, type WaitForEventOptions, type WorkflowContext } from "./context.ts";
+export { RunContext, type ChildOptions, type StepInfo, type StepOptions, type WaitForEventOptions, type WorkflowContext } from "./context.ts";
 export {
+  ChildFailedError,
   EngineUnavailableError,
   LeaseLostError,
   NonDeterminismError,

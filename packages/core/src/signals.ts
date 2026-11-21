@@ -97,7 +97,8 @@ export async function consumeSignal(pool: Connectable, params: WaitLease & { rea
 }
 
 /**
- * Gives up the lease while the run waits for signals, unless one has already arrived (the lost-wakeup rule):
+ * Gives up the lease while the run waits for signals or children, unless one has already arrived or finished
+ * (the lost-wakeup rule):
  * lock the run row first, then look for unconsumed signals in a new statement, which sees every signal
  * committed before the lock was granted. A sender that comes later finds the run waiting and wakes it.
  */
@@ -108,6 +109,8 @@ export async function suspendWaiting(
     readonly status: "sleeping" | "waiting";
     readonly wakeAt: Date | null;
     readonly signalNames: readonly string[];
+    /** Idempotency keys of the children the run waits for (ctx.child). */
+    readonly childKeys?: readonly string[];
     readonly reason: string;
   },
 ): Promise<"suspended" | "retry" | "lease_lost"> {
@@ -117,6 +120,10 @@ export async function suspendWaiting(
     if (params.signalNames.length > 0) {
       const waiting = await client.query(sql("any_unconsumed_signal"), [params.runId, params.signalNames]);
       if ((waiting.rowCount ?? 0) > 0) return "retry";
+    }
+    if (params.childKeys && params.childKeys.length > 0) {
+      const finished = await client.query(sql("any_finished_child"), [params.runId, params.childKeys]);
+      if ((finished.rowCount ?? 0) > 0) return "retry";
     }
     const suspended = await client.query(sql("suspend_run"), [
       params.runId,
