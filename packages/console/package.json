@@ -1,6 +1,6 @@
 {
   "name": "@tenaz/console",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Tenaz operator console: a request handler to mount in an admin area.",
   "private": true,
   "license": "UNLICENSED",

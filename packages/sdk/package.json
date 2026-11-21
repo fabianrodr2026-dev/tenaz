@@ -1,6 +1,6 @@
 {
   "name": "@tenaz/sdk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Tenaz durable workflows on PostgreSQL: defineWorkflow, the client and the worker.",
   "private": true,
   "license": "UNLICENSED",
