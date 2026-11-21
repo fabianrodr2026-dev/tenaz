@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   defineWorkflow,
   executeRun,
+  LeaseLostError,
   NonRetryableError,
   RunFailedError,
   silentLogger,
@@ -140,15 +141,45 @@ describe("step retries", () => {
     const { id } = await startRun(db.pool, { tenantId, namespace: "default", queue, workflowName: "counted", workflowVersion: "1", input: null });
     const deps = { db: db.pool, workerId: randomUUID(), registry: new WorkflowRegistry([counted]), logger: silentLogger };
     const [first] = await claimRuns(db.pool, { queue, limit: 1, workerId: deps.workerId, leaseMs: 30_000, workflows: [counted] });
-    const oldWorker = executeRun(first!, deps);
+    const heartbeat = new AbortController(); // what a real worker's heartbeat does when the lease is gone
+    const oldWorker = executeRun(first!, deps, heartbeat.signal);
     await waitFor(async () => ((await attemptRows(id)).length === 1 ? true : undefined));
 
     await db.pool.query("update tenaz.runs set lease_expires_at = now() - interval '1 second' where id = $1", [id]);
     await reapExpiredLeases(db.pool);
+    heartbeat.abort(new LeaseLostError(id, "heartbeat"));
     const [second] = await claimRuns(db.pool, { queue, limit: 1, workerId: randomUUID(), leaseMs: 30_000, workflows: [counted] });
     expect(await executeRun(second!, deps)).toBe("succeeded");
     expect(attemptsSeen).toEqual([1, 2]);
     expect(await oldWorker).toBe("lease_lost");
+  });
+
+  it("still waits out the backoff after a take-over, counting from the last failure", async () => {
+    const tenantId = await ensureTenant(db.pool, "retry-tests");
+    const startedAt: number[] = [];
+    const patient = defineWorkflow({ name: "backoff-after-takeover", version: "1" }, async (ctx) =>
+      ctx.step("call", ({ attempt }) => {
+        startedAt.push(Date.now());
+        if (attempt === 1) throw new Error("first fails");
+        return "second works";
+      }, { retries: 2, backoff: { initial: 1_500, jitter: false } }),
+    );
+    const queue = `q-${randomUUID()}`;
+    const { id } = await startRun(db.pool, { tenantId, namespace: "default", queue, workflowName: "backoff-after-takeover", workflowVersion: "1", input: null });
+    const deps = { db: db.pool, workerId: randomUUID(), registry: new WorkflowRegistry([patient]), logger: silentLogger };
+    const [first] = await claimRuns(db.pool, { queue, limit: 1, workerId: deps.workerId, leaseMs: 30_000, workflows: [patient] });
+    const oldWorker = executeRun(first!, deps);
+    await waitFor(async () => ((await attemptRows(id)).length === 1 ? true : undefined));
+
+    // The worker dies during its backoff wait; another takes over at once.
+    await db.pool.query("update tenaz.runs set lease_expires_at = now() - interval '1 second' where id = $1", [id]);
+    await reapExpiredLeases(db.pool);
+    const [second] = await claimRuns(db.pool, { queue, limit: 1, workerId: randomUUID(), leaseMs: 30_000, workflows: [patient] });
+    expect(await executeRun(second!, deps)).toBe("succeeded");
+    await oldWorker;
+
+    const [failure] = await attemptRows(id);
+    expect(startedAt[1]! - failure!.failed_at.getTime()).toBeGreaterThanOrEqual(1_450);
   });
 
   it("rejects bad retry options as a failed run", async () => {

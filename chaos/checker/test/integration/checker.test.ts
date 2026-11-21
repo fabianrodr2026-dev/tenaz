@@ -176,6 +176,27 @@ describe("checkInvariants", () => {
     });
   });
 
+  it("I10: checks that retries waited at least the shortest backoff", async () => {
+    const mock = await startRecordingMock({ failFirst: () => 2 });
+    try {
+      await withDatabase(async (database) => {
+        const [id] = await cleanHistory(database, mock, 1);
+        const report = await checkInvariants({ db: database.pool, deliveries: mock.deliveries, applied: mock.applied });
+        expect(report.violations).toEqual([]);
+        expect(mock.deliveries.filter((d) => d.failed).length).toBeGreaterThan(0);
+
+        await database.pool.query(
+          "update tenaz.step_attempts a set failed_at = s.completed_at - interval '1 millisecond' from tenaz.steps s where s.run_id = a.run_id and s.seq = a.seq and a.run_id = $1 and a.attempt = 2",
+          [id],
+        );
+        const tampered = await checkInvariants({ db: database.pool, deliveries: mock.deliveries, applied: mock.applied });
+        expect(tampered.violations.some((v) => v.invariant === "I10" && v.runId === id)).toBe(true);
+      });
+    } finally {
+      await mock.close();
+    }
+  });
+
   it("I6: flags a saved step whose effect never reached the service, or saved a different value", async () => {
     await scenario(async (database, mock) => {
       const [id] = await cleanHistory(database, mock, 1);

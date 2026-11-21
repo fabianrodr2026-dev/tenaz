@@ -8,7 +8,7 @@ import { expectedTick, tickWorkflow, type TickInput } from "./tick.ts";
 import { expectedTransfer, transferWorkflow, type TransferInput } from "./transfer.ts";
 
 export { cancellableWorkflow, EXPECT_CANCELLED, type CancellableInput } from "./cancellable.ts";
-export { createLinearWorkflow, expectedLinear, type LinearInput, type LinearOutput } from "./linear.ts";
+export { createLinearWorkflow, expectedLinear, LINEAR_RETRY, type LinearInput, type LinearOutput } from "./linear.ts";
 export { createParentWorkflow, expectedParent, type ParentOutput } from "./parent.ts";
 export { mockClient, startRecordingMock, type Delivery, type RecordingMock, type RecordingMockOptions } from "./mock.ts";
 export { randomFrom, valueFor, type Random } from "./random.ts";

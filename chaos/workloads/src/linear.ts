@@ -2,6 +2,9 @@ import { defineWorkflow } from "@tenaz/sdk";
 import { mockClient } from "./mock.ts";
 import { valueFor } from "./random.ts";
 
+/** How the linear workload retries its calls; the checker's I10 holds the delays to it. */
+export const LINEAR_RETRY = Object.freeze({ retries: 4, backoff: Object.freeze({ initial: 30, factor: 2 }) });
+
 export interface LinearInput {
   /** How many calls to the recording mock. */
   readonly steps: number;
@@ -19,7 +22,7 @@ export function createLinearWorkflow(mockUrl: string) {
     let total = 0;
     for (let i = 1; i <= input.steps; i++) {
       const value = valueFor(input.seed, i);
-      total += await ctx.step(`call-${i}`, ({ idempotencyKey, signal }) => mock.apply(idempotencyKey, value, signal));
+      total += await ctx.step(`call-${i}`, ({ idempotencyKey, signal }) => mock.apply(idempotencyKey, value, signal), LINEAR_RETRY);
     }
     return { total };
   });

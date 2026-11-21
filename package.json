@@ -16,7 +16,8 @@
     "migrate": "node --env-file-if-exists=.env packages/migrations/src/cli.ts --dir migrations",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "chaos": "node chaos/harness/src/main.ts",
-    "tenaz": "node --env-file-if-exists=.env packages/cli/src/main.ts"
+    "tenaz": "node --env-file-if-exists=.env packages/cli/src/main.ts",
+    "soak": "node chaos/harness/src/main.ts --faults none --workers 4 --runs 3000 --duration 120000"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

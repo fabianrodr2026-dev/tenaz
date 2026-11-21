@@ -353,6 +353,18 @@ export class RunContext implements WorkflowContext {
     const previous = this.#attempts.get(seq);
     // A worker died after recording the last allowed attempt but before saving the failure.
     if (previous && previous.attempts >= policy.maxAttempts) return this.#saveFailure(seq, name, kind, previous.lastError);
+    if (previous) {
+      // A take-over interrupted the backoff wait: wait out at least its shortest possible length (I10),
+      // counted from when the last attempt failed.
+      const resumeAt = previous.lastFailedAt.getTime() + backoffDelay(policy, previous.attempts, () => 0);
+      const remaining = resumeAt - (Date.now() + this.#clockOffsetMs);
+      if (remaining > this.#longRetryDelayMs) {
+        const suspended = await this.#suspend({ status: "sleeping", wakeAt: new Date(resumeAt), reason: "retry" });
+        if (suspended === "cancel_requested") await this.#boundary(seq, undefined);
+      } else if (remaining > 0) {
+        await sleep(remaining, this.signal);
+      }
+    }
 
     for (let attempt = (previous?.attempts ?? 0) + 1; ; attempt++) {
       this.#throwIfStopped();

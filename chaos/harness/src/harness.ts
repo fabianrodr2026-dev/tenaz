@@ -17,7 +17,7 @@ import {
   type TransferInput,
 } from "@tenaz/chaos-workloads";
 import { migrate } from "@tenaz/migrations";
-import { ensureTenant, setSchedulePaused, upsertSchedule } from "@tenaz/core";
+import { ensureTenant, queueHealth, setSchedulePaused, upsertSchedule, type QueueHealth } from "@tenaz/core";
 import { Tenaz, type Workflow } from "@tenaz/sdk";
 import { createDatabase, databaseUrl, dropDatabase, repoMigrationsDir, uniqueDatabaseName } from "@tenaz/testkit/databases";
 import { startTestServer, type TestServer } from "@tenaz/testkit/server";
@@ -56,6 +56,8 @@ export interface ChaosReport {
   readonly settled: boolean;
   readonly check: CheckReport;
   readonly unexpectedExits: { readonly worker: string; readonly exit: WorkerExit }[];
+  /** Queue depth, dead rows and the oldest transaction once the runs settled. */
+  readonly health: QueueHealth;
   /** History of the runs that broke an invariant, and the workers' last log lines. Only when something failed. */
   readonly evidence?: { readonly history: unknown[]; readonly workerLogs: Record<string, readonly string[]> };
 }
@@ -86,8 +88,11 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
     ? { adminUrl: options.adminUrl, stop: () => Promise.resolve() }
     : await startTestServer({ embedded: true, durable: true });
   const dbName = uniqueDatabaseName(`chaos_${settings.seed}`);
-  // 40-200 ms per call keeps runs in flight for about a second, so faults land mid-run.
-  const mock = await startRecordingMock({ delayMs: (key) => 40 + (hash(key) % 160) });
+  // 40-200 ms per call keeps runs in flight for about a second; a fifth of the calls fail once or twice first (I10).
+  const mock = await startRecordingMock({
+    delayMs: (key) => 40 + (hash(key) % 160),
+    failFirst: (key) => (hash(key) % 5 === 0 ? 1 + (hash(key) % 2) : 0),
+  });
   let pool: pg.Pool | undefined;
   const workers: WorkerProcess[] = [];
 
@@ -262,6 +267,7 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
       await sleep(250);
     }
 
+    const health = await retry(() => queueHealth(pool!));
     await Promise.all(workers.map((w) => w.stop()));
     const check = await checkInvariants({
       db: pool,
@@ -289,6 +295,7 @@ export async function runChaos(options: ChaosOptions): Promise<ChaosReport> {
       settled,
       check,
       unexpectedExits,
+      health,
       ...(evidence ? { evidence } : {}),
     };
   } finally {
