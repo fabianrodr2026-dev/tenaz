@@ -3,6 +3,18 @@ export { decode, encode, encodeText, type Json } from "./codec.ts";
 export { isUuid, type Queryable } from "./db.ts";
 export { SerializationError, serializeError, TenazError, type SerializedError } from "./errors.ts";
 export {
+  finishRun,
+  heartbeat,
+  reapExpiredLeases,
+  recordHistory,
+  releaseRun,
+  type FinishParams,
+  type HeartbeatResult,
+  type HistoryEvent,
+  type LeaseRef,
+  type ReapedRun,
+} from "./leases.ts";
+export {
   ensureTenant,
   FINAL_STATUSES,
   getRun,

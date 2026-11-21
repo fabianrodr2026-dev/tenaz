@@ -6,9 +6,14 @@ export type SqlName =
   | "claim"
   | "ensure_tenant"
   | "find_run_by_key"
+  | "finish_run"
   | "get_run"
+  | "heartbeat"
   | "load_steps"
+  | "reaper"
   | "record_attempt"
+  | "record_history"
+  | "release_run"
   | "start_run";
 
 const cache = new Map<SqlName, string>();
