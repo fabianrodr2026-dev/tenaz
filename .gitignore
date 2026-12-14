@@ -11,8 +11,9 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 
-# No documentation in this repository; it lives in ../docs/
+# No documentation in this repository; it lives in ../docs/. The README is the one exception.
 *.md
+!/README.md
 docs/
 features.json
 
